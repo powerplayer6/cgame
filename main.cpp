@@ -7,6 +7,8 @@
 #include <float.h>
 #include <algorithm>
 #include <vector>
+#include <stdio.h>
+#include <initializer_list>
 
 const int SCREEN_WIDTH  = 800;
 const int SCREEN_HEIGHT = 600;
@@ -22,6 +24,10 @@ static bool g_Running = true;
 static bool g_IsDraggingLeft  = false;
 static bool g_IsDraggingRight = false;
 static POINT g_LastMousePos = { 0, 0 };
+
+// FPS Control Variables
+static bool g_CapFPS = true;
+static bool g_TPressedLastFrame = false;
 
 struct float3 { float x, y, z; };
 struct float2 { float x, y; };
@@ -45,7 +51,7 @@ Face g_CubeFaces[] = {
 };
 
 float3 g_PlayerPos = { 0.0f, 0.5f, 0.0f };
-float g_PlayerYaw = 0.0f; // Facing angle of the player cube
+float g_PlayerYaw = 0.0f;
 float g_PlayerVelY = 0.0f;
 bool g_IsGrounded = true;
 
@@ -67,6 +73,71 @@ const float MOVE_SPEED = 4.0f;
 const float JUMP_FORCE = 6.5f;
 const float GRAVITY    = -18.0f;
 const float MOUSE_SENSITIVITY = 0.005f;
+
+// -----------------------------------------------------------------------------
+// Simple 5x7 Pixel Font Engine
+// -----------------------------------------------------------------------------
+static uint8_t g_Font5x7[128][7] = { 0 };
+
+void InitFont() {
+    auto setChar = [](char c, std::initializer_list<uint8_t> rows) {
+        int i = 0;
+        for (uint8_t r : rows) {
+            if (i < 7) g_Font5x7[(uint8_t)c][i++] = r;
+        }
+    };
+
+    setChar('0', { 0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E });
+    setChar('1', { 0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E });
+    setChar('2', { 0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F });
+    setChar('3', { 0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E });
+    setChar('4', { 0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02 });
+    setChar('5', { 0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E });
+    setChar('6', { 0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E });
+    setChar('7', { 0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08 });
+    setChar('8', { 0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E });
+    setChar('9', { 0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C });
+    setChar('F', { 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10 });
+    setChar('P', { 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10 });
+    setChar('S', { 0x0E, 0x11, 0x10, 0x0E, 0x01, 0x11, 0x0E });
+    setChar('C', { 0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E });
+    setChar('A', { 0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 });
+    setChar('U', { 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E });
+    setChar('N', { 0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11 });
+    setChar('E', { 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F });
+    setChar('D', { 0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C });
+    setChar(':', { 0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00 });
+    setChar(' ', { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 });
+    setChar('[', { 0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E });
+    setChar(']', { 0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E });
+}
+
+void DrawTextOverlay(int x, int y, const char* text, uint32_t color, int scale = 2) {
+    int curX = x;
+    while (*text) {
+        char c = *text;
+        if (c >= 0 && c < 128) {
+            for (int row = 0; row < 7; ++row) {
+                uint8_t rowBits = g_Font5x7[(uint8_t)c][row];
+                for (int col = 0; col < 5; ++col) {
+                    if (rowBits & (1 << (4 - col))) {
+                        for (int sy = 0; sy < scale; ++sy) {
+                            for (int sx = 0; sx < scale; ++sx) {
+                                int px = curX + col * scale + sx;
+                                int py = y + row * scale + sy;
+                                if (px >= 0 && px < SCREEN_WIDTH && py >= 0 && py < SCREEN_HEIGHT) {
+                                    g_PixelBuffer[py * SCREEN_WIDTH + px] = color;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        curX += 6 * scale;
+        text++;
+    }
+}
 
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     switch (uMsg) {
@@ -112,7 +183,6 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                 if (g_CamPitch > 1.4f)  g_CamPitch = 1.4f;
                 if (g_CamPitch < 0.05f) g_CamPitch = 0.05f;
 
-                // Holding Right Click snaps the cube's facing direction directly to the camera view angle
                 if (g_IsDraggingRight) {
                     g_PlayerYaw = g_CamYaw;
                 }
@@ -145,7 +215,6 @@ inline float EdgeFunction(float2 a, float2 b, float2 c) {
     return (c.x - a.x) * (b.y - a.y) - (c.y - a.y) * (b.x - a.x);
 }
 
-// Transform point by local Y-rotation then translate to world space
 float3 TransformLocalToWorld(float3 v, float3 pos, float yaw) {
     float s = sinf(yaw);
     float c = cosf(yaw);
@@ -428,7 +497,6 @@ void RenderCube(float3 position, float yaw, float3 lightPos, float3 camPos, floa
     for (int i = 0; i < 6; i++) {
         Face f = g_CubeFaces[i];
 
-        // Rotate normal to match transformed cube geometry
         float3 norm = {
             baseNormals[i].x * c - baseNormals[i].z * s,
             baseNormals[i].y,
@@ -535,6 +603,8 @@ void ResolveCubeCollision() {
 }
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
+    InitFont();
+
     WNDCLASSA wc = { 0 };
     wc.lpfnWndProc = WindowProc;
     wc.hInstance = hInstance;
@@ -545,7 +615,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     RECT wr = { 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT };
     AdjustWindowRect(&wr, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE);
 
-    HWND hwnd = CreateWindowExA(0, wc.lpszClassName, "Dynamic Shadows, Jumping & Correct Facing",
+    HWND hwnd = CreateWindowExA(0, wc.lpszClassName, "Dynamic Shadows, FPS Counter & Toggle",
                                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
                                CW_USEDEFAULT, CW_USEDEFAULT, wr.right - wr.left, wr.bottom - wr.top,
                                NULL, NULL, hInstance, NULL);
@@ -572,6 +642,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     QueryPerformanceFrequency(&frequency);
     QueryPerformanceCounter(&t1);
 
+    // Dynamic FPS Calculations
+    float frameTimes[10] = { 0 };
+    int frameTimeIndex = 0;
+
     MSG msg = { 0 };
     while (g_Running) {
         while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
@@ -582,6 +656,23 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         QueryPerformanceCounter(&t2);
         float dt = (float)(t2.QuadPart - t1.QuadPart) / (float)frequency.QuadPart;
         t1 = t2;
+
+        if (dt > 0.1f) dt = 0.1f;
+
+        // Smooth FPS calculation
+        frameTimes[frameTimeIndex] = dt;
+        frameTimeIndex = (frameTimeIndex + 1) % 10;
+        float avgDt = 0.0f;
+        for (int i = 0; i < 10; ++i) avgDt += frameTimes[i];
+        avgDt /= 10.0f;
+        int currentFPS = (avgDt > 0.00001f) ? (int)(1.0f / avgDt) : 0;
+
+        // Toggle Cap/Uncap FPS Key Check ('T')
+        bool tIsDown = (GetAsyncKeyState('T') & 0x8000) != 0;
+        if (tIsDown && !g_TPressedLastFrame) {
+            g_CapFPS = !g_CapFPS;
+        }
+        g_TPressedLastFrame = tIsDown;
 
         // Orbit light
         g_LightOrbitAngle += LIGHT_ORBIT_SPEED * dt;
@@ -600,13 +691,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
             g_PlayerPos.z - g_CamDistance * cosf(g_CamYaw) * cosf(g_CamPitch)
         };
 
-        // Forward and Right direction vectors derived directly from player's current yaw
         float fwdX = -sinf(g_PlayerYaw);
         float fwdZ =  cosf(g_PlayerYaw);
         float rightX =  cosf(g_PlayerYaw);
         float rightZ =  sinf(g_PlayerYaw);
 
-        // Movement relative to cube facing direction
+        // Movement
         if (GetAsyncKeyState('W') & 0x8000) {
             g_PlayerPos.x += fwdX * MOVE_SPEED * dt;
             g_PlayerPos.z += fwdZ * MOVE_SPEED * dt;
@@ -624,17 +714,16 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
             g_PlayerPos.z += rightZ * MOVE_SPEED * dt;
         }
 
-        // Jump (Space Bar)
+        // Jump
         if ((GetAsyncKeyState(VK_SPACE) & 0x8000) && g_IsGrounded) {
             g_PlayerVelY = JUMP_FORCE;
             g_IsGrounded = false;
         }
 
-        // Apply Gravity & Update Vertical Position
+        // Gravity
         g_PlayerVelY += GRAVITY * dt;
         g_PlayerPos.y += g_PlayerVelY * dt;
 
-        // Ground Collision Check
         g_IsGrounded = false;
         if (g_PlayerPos.y <= 0.5f) {
             g_PlayerPos.y = 0.5f;
@@ -642,12 +731,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
             g_IsGrounded = true;
         }
 
-        // Static Cube Collision Resolution
         ResolveCubeCollision();
 
         ClearBuffers(0xFF87CEEB);
 
-        // Render pass: Ground -> Shadows -> Cubes -> Light
+        // Render Scene
         RenderGroundPlane(camPos, sY, cY, sP, cP);
         RenderCubeShadow(g_PlayerPos, g_PlayerYaw, g_LightPos, camPos, sY, cY, sP, cP);
         RenderCubeShadow(g_StaticCubePos, 0.0f, g_LightPos, camPos, sY, cY, sP, cP);
@@ -655,11 +743,21 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         RenderCube(g_StaticCubePos, 0.0f, g_LightPos, camPos, sY, cY, sP, cP);
         RenderLight(g_LightPos, camPos, sY, cY, sP, cP);
 
+        // Draw HUD FPS Overlay
+        char fpsString[64];
+        snprintf(fpsString, sizeof(fpsString), "FPS: %d %s", currentFPS, g_CapFPS ? "[CAP]" : "[UNCAPPED]");
+        DrawTextOverlay(SCREEN_WIDTH - 260, 15, fpsString, 0xFF00FF00, 2);
+
         StretchDIBits(hdc, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT,
                       0, 0, SCREEN_WIDTH, SCREEN_HEIGHT,
                       g_PixelBuffer, &g_BitmapInfo, DIB_RGB_COLORS, SRCCOPY);
 
-        //Sleep(16);
+        // Cap/Uncap execution control
+        if (g_CapFPS) {
+            Sleep(16);
+        } else {
+            Sleep(0);
+        }
     }
 
     ReleaseDC(hwnd, hdc);
