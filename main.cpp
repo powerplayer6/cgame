@@ -44,6 +44,9 @@ Face g_CubeFaces[] = {
 };
 
 float3 g_PlayerPos = { 0.0f, 0.5f, 0.0f };
+float g_PlayerVelY = 0.0f;
+bool g_IsGrounded = true;
+
 float3 g_StaticCubePos = { 2.5f, 0.5f, 0.0f };
 
 float3 g_LightPos = { 1.0f, 3.0f, 1.0f };
@@ -54,12 +57,13 @@ float g_CamYaw = 0.0f;
 float g_CamPitch = 0.3f;
 float g_CamDistance = 6.0f;
 
-// Camera distance constraints
 const float MIN_CAM_DISTANCE = 2.0f;
 const float MAX_CAM_DISTANCE = 20.0f;
 const float ZOOM_SENSITIVITY = 0.005f;
 
 const float MOVE_SPEED = 4.0f;
+const float JUMP_FORCE = 6.5f;
+const float GRAVITY    = -18.0f;
 const float MOUSE_SENSITIVITY = 0.005f;
 
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
@@ -91,8 +95,6 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         case WM_MOUSEWHEEL: {
             short delta = GET_WHEEL_DELTA_WPARAM(wParam);
             g_CamDistance -= (float)delta * ZOOM_SENSITIVITY;
-            
-            // Clamp camera distance within bounds
             if (g_CamDistance < MIN_CAM_DISTANCE) g_CamDistance = MIN_CAM_DISTANCE;
             if (g_CamDistance > MAX_CAM_DISTANCE) g_CamDistance = MAX_CAM_DISTANCE;
             return 0;
@@ -156,7 +158,6 @@ std::vector<float3> ClipPolygonNearZ(const std::vector<float3>& poly, float near
     return out;
 }
 
-// Low-level triangle rasterizer (preserves Z-buffer depth)
 void DrawTriangleInternal(float3 v0, float3 v1, float3 v2, 
                           float2 p0, float2 p1, float2 p2, 
                           uint32_t color) {
@@ -204,7 +205,6 @@ void DrawTriangleInternal(float3 v0, float3 v1, float3 v2,
     }
 }
 
-// Near-plane clipped triangle rasterizer (fixes disappearing geometry/holes)
 void DrawClippedTriangle(float3 v0, float3 v1, float3 v2, uint32_t color) {
     std::vector<float3> poly = { v0, v1, v2 };
     poly = ClipPolygonNearZ(poly, 0.1f);
@@ -222,7 +222,6 @@ void DrawClippedTriangle(float3 v0, float3 v1, float3 v2, uint32_t color) {
     }
 }
 
-// Shadow polygon rasterizer (uses shadow mask to avoid double-darkening & sky-darkening)
 void DrawShadowPolygon(const std::vector<float3>& worldVerts, float3 camPos, 
                        float sY, float cY, float sP, float cP) {
     if (worldVerts.size() < 3) return;
@@ -267,7 +266,6 @@ void DrawShadowPolygon(const std::vector<float3>& worldVerts, float3 camPos,
                 float w2 = EdgeFunction(p0, p1, p);
                 if (w0 >= 0 && w1 >= 0 && w2 >= 0) {
                     int idx = y * SCREEN_WIDTH + x;
-                    // Only darken rendered surfaces (ground), and only once per pixel
                     if (g_ZBuffer[idx] < FLT_MAX && !g_ShadowMask[idx]) {
                         g_ShadowMask[idx] = true;
                         uint32_t existing = g_PixelBuffer[idx];
@@ -350,7 +348,6 @@ void RenderCubeShadow(float3 cubePos, float3 lightPos, float3 camPos,
     DrawShadowPolygon(hull, camPos, sY, cY, sP, cP);
 }
 
-// Compute dynamic diffuse face lighting relative to orbital light
 uint32_t ApplyLighting(uint32_t baseColor, float3 norm, float3 faceCenter, float3 lightPos) {
     float3 lightDir = {
         lightPos.x - faceCenter.x,
@@ -363,7 +360,7 @@ uint32_t ApplyLighting(uint32_t baseColor, float3 norm, float3 faceCenter, float
     }
 
     float dot = norm.x * lightDir.x + norm.y * lightDir.y + norm.z * lightDir.z;
-    float intensity = fmaxf(0.25f, fminf(1.0f, dot)); // Ambient floor at 0.25
+    float intensity = fmaxf(0.25f, fminf(1.0f, dot));
 
     uint8_t r = (uint8_t)(((baseColor >> 16) & 0xFF) * intensity);
     uint8_t g = (uint8_t)(((baseColor >> 8) & 0xFF) * intensity);
@@ -449,6 +446,60 @@ void RenderLight(float3 lightPos, float3 camPos, float sY, float cY, float sP, f
     }
 }
 
+// Check and resolve 3D AABB collisions between player and static cube
+void ResolveCubeCollision() {
+    const float size = 1.0f; // Cube size (1x1x1)
+
+    float pMinX = g_PlayerPos.x - size * 0.5f;
+    float pMaxX = g_PlayerPos.x + size * 0.5f;
+    float pMinY = g_PlayerPos.y - size * 0.5f;
+    float pMaxY = g_PlayerPos.y + size * 0.5f;
+    float pMinZ = g_PlayerPos.z - size * 0.5f;
+    float pMaxZ = g_PlayerPos.z + size * 0.5f;
+
+    float sMinX = g_StaticCubePos.x - size * 0.5f;
+    float sMaxX = g_StaticCubePos.x + size * 0.5f;
+    float sMinY = g_StaticCubePos.y - size * 0.5f;
+    float sMaxY = g_StaticCubePos.y + size * 0.5f;
+    float sMinZ = g_StaticCubePos.z - size * 0.5f;
+    float sMaxZ = g_StaticCubePos.z + size * 0.5f;
+
+    // Check overlap on all 3 axes
+    bool overlapX = pMaxX > sMinX && pMinX < sMaxX;
+    bool overlapY = pMaxY > sMinY && pMinY < sMaxY;
+    bool overlapZ = pMaxZ > sMinZ && pMinZ < sMaxZ;
+
+    if (overlapX && overlapY && overlapZ) {
+        // Calculate penetration depths using center positions directly
+        float overlapX_dist = (g_PlayerPos.x > g_StaticCubePos.x) ? (sMaxX - pMinX) : (pMaxX - sMinX);
+        float overlapY_dist = (g_PlayerPos.y > g_StaticCubePos.y) ? (sMaxY - pMinY) : (pMaxY - sMinY);
+        float overlapZ_dist = (g_PlayerPos.z > g_StaticCubePos.z) ? (sMaxZ - pMinZ) : (pMaxZ - sMinZ);
+
+        // Find axis with minimum penetration depth to resolve collision
+        if (overlapY_dist < overlapX_dist && overlapY_dist < overlapZ_dist) {
+            // Vertical collision
+            if (g_PlayerPos.y > g_StaticCubePos.y && g_PlayerVelY <= 0.0f) {
+                // Landed on top of static cube
+                g_PlayerPos.y = sMaxY + size * 0.5f;
+                g_PlayerVelY = 0.0f;
+                g_IsGrounded = true;
+            } else if (g_PlayerPos.y < g_StaticCubePos.y && g_PlayerVelY > 0.0f) {
+                // Hit bottom of static cube
+                g_PlayerPos.y = sMinY - size * 0.5f;
+                g_PlayerVelY = 0.0f;
+            }
+        } else if (overlapX_dist < overlapZ_dist) {
+            // Horizontal X collision
+            if (g_PlayerPos.x > g_StaticCubePos.x) g_PlayerPos.x = sMaxX + size * 0.5f;
+            else g_PlayerPos.x = sMinX - size * 0.5f;
+        } else {
+            // Horizontal Z collision
+            if (g_PlayerPos.z > g_StaticCubePos.z) g_PlayerPos.z = sMaxZ + size * 0.5f;
+            else g_PlayerPos.z = sMinZ - size * 0.5f;
+        }
+    }
+}
+
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
     WNDCLASSA wc = { 0 };
     wc.lpfnWndProc = WindowProc;
@@ -460,7 +511,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     RECT wr = { 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT };
     AdjustWindowRect(&wr, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE);
 
-    HWND hwnd = CreateWindowExA(0, wc.lpszClassName, "Dynamic Shadows & Zoom Control",
+    HWND hwnd = CreateWindowExA(0, wc.lpszClassName, "Dynamic Shadows, Jumping & Collisions",
                                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
                                CW_USEDEFAULT, CW_USEDEFAULT, wr.right - wr.left, wr.bottom - wr.top,
                                NULL, NULL, hInstance, NULL);
@@ -515,10 +566,32 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
             g_PlayerPos.z - g_CamDistance * cosf(g_CamYaw) * cosf(g_CamPitch)
         };
 
+        // Horizontal Movement
         if (GetAsyncKeyState('W') & 0x8000) { g_PlayerPos.z += MOVE_SPEED * dt; }
         if (GetAsyncKeyState('S') & 0x8000) { g_PlayerPos.z -= MOVE_SPEED * dt; }
         if (GetAsyncKeyState('A') & 0x8000) { g_PlayerPos.x -= MOVE_SPEED * dt; }
         if (GetAsyncKeyState('D') & 0x8000) { g_PlayerPos.x += MOVE_SPEED * dt; }
+
+        // Jump (Space Bar)
+        if ((GetAsyncKeyState(VK_SPACE) & 0x8000) && g_IsGrounded) {
+            g_PlayerVelY = JUMP_FORCE;
+            g_IsGrounded = false;
+        }
+
+        // Apply Gravity & Update Vertical Position
+        g_PlayerVelY += GRAVITY * dt;
+        g_PlayerPos.y += g_PlayerVelY * dt;
+
+        // Main Ground Collision Check
+        g_IsGrounded = false;
+        if (g_PlayerPos.y <= 0.5f) {
+            g_PlayerPos.y = 0.5f;
+            g_PlayerVelY = 0.0f;
+            g_IsGrounded = true;
+        }
+
+        // Cube-to-Cube Collision Check
+        ResolveCubeCollision();
 
         ClearBuffers(0xFF87CEEB);
 
