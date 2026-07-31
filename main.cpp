@@ -19,7 +19,8 @@ static bool* g_ShadowMask = nullptr;
 static BITMAPINFO g_BitmapInfo = { 0 };
 static bool g_Running = true;
 
-static bool g_IsDragging = false;
+static bool g_IsDraggingLeft  = false;
+static bool g_IsDraggingRight = false;
 static POINT g_LastMousePos = { 0, 0 };
 
 struct float3 { float x, y, z; };
@@ -36,7 +37,7 @@ struct Face { int v[4]; uint32_t color; };
 
 Face g_CubeFaces[] = {
     { {0, 1, 2, 3}, 0xFFE74C3C }, // Back
-    { {5, 4, 7, 6}, 0xFF2ECC71 }, // Front
+    { {5, 4, 7, 6}, 0xFF2ECC71 }, // Front (FORWARD / GREEN FACE)
     { {4, 0, 3, 7}, 0xFF3498DB }, // Left
     { {1, 5, 6, 2}, 0xFFF1C40F }, // Right
     { {4, 5, 1, 0}, 0xFF9B59B6 }, // Bottom
@@ -44,6 +45,7 @@ Face g_CubeFaces[] = {
 };
 
 float3 g_PlayerPos = { 0.0f, 0.5f, 0.0f };
+float g_PlayerYaw = 0.0f; // Facing angle of the player cube
 float g_PlayerVelY = 0.0f;
 bool g_IsGrounded = true;
 
@@ -69,24 +71,52 @@ const float MOUSE_SENSITIVITY = 0.005f;
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     switch (uMsg) {
         case WM_LBUTTONDOWN: {
-            g_IsDragging = true;
+            g_IsDraggingLeft = true;
             g_LastMousePos.x = GET_X_LPARAM(lParam);
             g_LastMousePos.y = GET_Y_LPARAM(lParam);
             SetCapture(hwnd);
             return 0;
         }
         case WM_LBUTTONUP: {
-            if (g_IsDragging) { g_IsDragging = false; ReleaseCapture(); }
+            if (g_IsDraggingLeft) {
+                g_IsDraggingLeft = false;
+                if (!g_IsDraggingRight) ReleaseCapture();
+            }
+            return 0;
+        }
+        case WM_RBUTTONDOWN: {
+            g_IsDraggingRight = true;
+            g_LastMousePos.x = GET_X_LPARAM(lParam);
+            g_LastMousePos.y = GET_Y_LPARAM(lParam);
+            SetCapture(hwnd);
+            return 0;
+        }
+        case WM_RBUTTONUP: {
+            if (g_IsDraggingRight) {
+                g_IsDraggingRight = false;
+                if (!g_IsDraggingLeft) ReleaseCapture();
+            }
             return 0;
         }
         case WM_MOUSEMOVE: {
-            if (g_IsDragging) {
+            if (g_IsDraggingLeft || g_IsDraggingRight) {
                 int currentX = GET_X_LPARAM(lParam);
                 int currentY = GET_Y_LPARAM(lParam);
-                g_CamYaw   += (currentX - g_LastMousePos.x) * MOUSE_SENSITIVITY;
-                g_CamPitch += (currentY - g_LastMousePos.y) * MOUSE_SENSITIVITY;
+                
+                float dx = (currentX - g_LastMousePos.x) * MOUSE_SENSITIVITY;
+                float dy = (currentY - g_LastMousePos.y) * MOUSE_SENSITIVITY;
+
+                g_CamYaw   += dx;
+                g_CamPitch += dy;
+
                 if (g_CamPitch > 1.4f)  g_CamPitch = 1.4f;
                 if (g_CamPitch < 0.05f) g_CamPitch = 0.05f;
+
+                // Holding Right Click snaps the cube's facing direction directly to the camera view angle
+                if (g_IsDraggingRight) {
+                    g_PlayerYaw = g_CamYaw;
+                }
+
                 g_LastMousePos.x = currentX;
                 g_LastMousePos.y = currentY;
             }
@@ -113,6 +143,17 @@ void ClearBuffers(uint32_t color) {
 
 inline float EdgeFunction(float2 a, float2 b, float2 c) {
     return (c.x - a.x) * (b.y - a.y) - (c.y - a.y) * (b.x - a.x);
+}
+
+// Transform point by local Y-rotation then translate to world space
+float3 TransformLocalToWorld(float3 v, float3 pos, float yaw) {
+    float s = sinf(yaw);
+    float c = cosf(yaw);
+    return {
+        v.x * c - v.z * s + pos.x,
+        v.y + pos.y,
+        v.x * s + v.z * c + pos.z
+    };
 }
 
 float3 WorldToCamera(float3 p, float3 camPos, float sY, float cY, float sP, float cP) {
@@ -326,15 +367,11 @@ std::vector<float3> ConvexHullXZ(const std::vector<float3>& points) {
     return hull;
 }
 
-void RenderCubeShadow(float3 cubePos, float3 lightPos, float3 camPos,
+void RenderCubeShadow(float3 cubePos, float yaw, float3 lightPos, float3 camPos,
                       float sY, float cY, float sP, float cP) {
     std::vector<float3> projected;
     for (int i = 0; i < 8; ++i) {
-        float3 worldPt = {
-            g_CubeVertices[i].x + cubePos.x,
-            g_CubeVertices[i].y + cubePos.y,
-            g_CubeVertices[i].z + cubePos.z
-        };
+        float3 worldPt = TransformLocalToWorld(g_CubeVertices[i], cubePos, yaw);
         if (worldPt.y > 0.001f && worldPt.y < lightPos.y) {
             projected.push_back(ProjectPointOntoGround(worldPt, lightPos));
         } else {
@@ -369,18 +406,14 @@ uint32_t ApplyLighting(uint32_t baseColor, float3 norm, float3 faceCenter, float
     return (0xFF << 24) | (r << 16) | (g << 8) | b;
 }
 
-void RenderCube(float3 position, float3 lightPos, float3 camPos, float sY, float cY, float sP, float cP) {
+void RenderCube(float3 position, float yaw, float3 lightPos, float3 camPos, float sY, float cY, float sP, float cP) {
     float3 camVerts[8];
     for (int i = 0; i < 8; i++) {
-        float3 worldPt = {
-            g_CubeVertices[i].x + position.x,
-            g_CubeVertices[i].y + position.y,
-            g_CubeVertices[i].z + position.z
-        };
+        float3 worldPt = TransformLocalToWorld(g_CubeVertices[i], position, yaw);
         camVerts[i] = WorldToCamera(worldPt, camPos, sY, cY, sP, cP);
     }
 
-    float3 faceNormals[6] = {
+    float3 baseNormals[6] = {
         { 0.0f,  0.0f, -1.0f}, // Back
         { 0.0f,  0.0f,  1.0f}, // Front
         {-1.0f,  0.0f,  0.0f}, // Left
@@ -389,16 +422,26 @@ void RenderCube(float3 position, float3 lightPos, float3 camPos, float sY, float
         { 0.0f,  1.0f,  0.0f}  // Top
     };
 
+    float s = sinf(yaw);
+    float c = cosf(yaw);
+
     for (int i = 0; i < 6; i++) {
         Face f = g_CubeFaces[i];
 
-        float3 faceCenter = {
-            position.x + faceNormals[i].x * 0.5f,
-            position.y + faceNormals[i].y * 0.5f,
-            position.z + faceNormals[i].z * 0.5f
+        // Rotate normal to match transformed cube geometry
+        float3 norm = {
+            baseNormals[i].x * c - baseNormals[i].z * s,
+            baseNormals[i].y,
+            baseNormals[i].x * s + baseNormals[i].z * c
         };
 
-        uint32_t shadedColor = ApplyLighting(f.color, faceNormals[i], faceCenter, lightPos);
+        float3 faceCenter = {
+            position.x + norm.x * 0.5f,
+            position.y + norm.y * 0.5f,
+            position.z + norm.z * 0.5f
+        };
+
+        uint32_t shadedColor = ApplyLighting(f.color, norm, faceCenter, lightPos);
 
         DrawClippedTriangle(camVerts[f.v[0]], camVerts[f.v[1]], camVerts[f.v[2]], shadedColor);
         DrawClippedTriangle(camVerts[f.v[0]], camVerts[f.v[2]], camVerts[f.v[3]], shadedColor);
@@ -446,9 +489,8 @@ void RenderLight(float3 lightPos, float3 camPos, float sY, float cY, float sP, f
     }
 }
 
-// Check and resolve 3D AABB collisions between player and static cube
 void ResolveCubeCollision() {
-    const float size = 1.0f; // Cube size (1x1x1)
+    const float size = 1.0f;
 
     float pMinX = g_PlayerPos.x - size * 0.5f;
     float pMaxX = g_PlayerPos.x + size * 0.5f;
@@ -464,36 +506,28 @@ void ResolveCubeCollision() {
     float sMinZ = g_StaticCubePos.z - size * 0.5f;
     float sMaxZ = g_StaticCubePos.z + size * 0.5f;
 
-    // Check overlap on all 3 axes
     bool overlapX = pMaxX > sMinX && pMinX < sMaxX;
     bool overlapY = pMaxY > sMinY && pMinY < sMaxY;
     bool overlapZ = pMaxZ > sMinZ && pMinZ < sMaxZ;
 
     if (overlapX && overlapY && overlapZ) {
-        // Calculate penetration depths using center positions directly
         float overlapX_dist = (g_PlayerPos.x > g_StaticCubePos.x) ? (sMaxX - pMinX) : (pMaxX - sMinX);
         float overlapY_dist = (g_PlayerPos.y > g_StaticCubePos.y) ? (sMaxY - pMinY) : (pMaxY - sMinY);
         float overlapZ_dist = (g_PlayerPos.z > g_StaticCubePos.z) ? (sMaxZ - pMinZ) : (pMaxZ - sMinZ);
 
-        // Find axis with minimum penetration depth to resolve collision
         if (overlapY_dist < overlapX_dist && overlapY_dist < overlapZ_dist) {
-            // Vertical collision
             if (g_PlayerPos.y > g_StaticCubePos.y && g_PlayerVelY <= 0.0f) {
-                // Landed on top of static cube
                 g_PlayerPos.y = sMaxY + size * 0.5f;
                 g_PlayerVelY = 0.0f;
                 g_IsGrounded = true;
             } else if (g_PlayerPos.y < g_StaticCubePos.y && g_PlayerVelY > 0.0f) {
-                // Hit bottom of static cube
                 g_PlayerPos.y = sMinY - size * 0.5f;
                 g_PlayerVelY = 0.0f;
             }
         } else if (overlapX_dist < overlapZ_dist) {
-            // Horizontal X collision
             if (g_PlayerPos.x > g_StaticCubePos.x) g_PlayerPos.x = sMaxX + size * 0.5f;
             else g_PlayerPos.x = sMinX - size * 0.5f;
         } else {
-            // Horizontal Z collision
             if (g_PlayerPos.z > g_StaticCubePos.z) g_PlayerPos.z = sMaxZ + size * 0.5f;
             else g_PlayerPos.z = sMinZ - size * 0.5f;
         }
@@ -511,7 +545,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     RECT wr = { 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT };
     AdjustWindowRect(&wr, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE);
 
-    HWND hwnd = CreateWindowExA(0, wc.lpszClassName, "Dynamic Shadows, Jumping & Collisions",
+    HWND hwnd = CreateWindowExA(0, wc.lpszClassName, "Dynamic Shadows, Jumping & Correct Facing",
                                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
                                CW_USEDEFAULT, CW_USEDEFAULT, wr.right - wr.left, wr.bottom - wr.top,
                                NULL, NULL, hInstance, NULL);
@@ -566,11 +600,29 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
             g_PlayerPos.z - g_CamDistance * cosf(g_CamYaw) * cosf(g_CamPitch)
         };
 
-        // Horizontal Movement
-        if (GetAsyncKeyState('W') & 0x8000) { g_PlayerPos.z += MOVE_SPEED * dt; }
-        if (GetAsyncKeyState('S') & 0x8000) { g_PlayerPos.z -= MOVE_SPEED * dt; }
-        if (GetAsyncKeyState('A') & 0x8000) { g_PlayerPos.x -= MOVE_SPEED * dt; }
-        if (GetAsyncKeyState('D') & 0x8000) { g_PlayerPos.x += MOVE_SPEED * dt; }
+        // Forward and Right direction vectors derived directly from player's current yaw
+        float fwdX = -sinf(g_PlayerYaw);
+        float fwdZ =  cosf(g_PlayerYaw);
+        float rightX =  cosf(g_PlayerYaw);
+        float rightZ =  sinf(g_PlayerYaw);
+
+        // Movement relative to cube facing direction
+        if (GetAsyncKeyState('W') & 0x8000) {
+            g_PlayerPos.x += fwdX * MOVE_SPEED * dt;
+            g_PlayerPos.z += fwdZ * MOVE_SPEED * dt;
+        }
+        if (GetAsyncKeyState('S') & 0x8000) {
+            g_PlayerPos.x -= fwdX * MOVE_SPEED * dt;
+            g_PlayerPos.z -= fwdZ * MOVE_SPEED * dt;
+        }
+        if (GetAsyncKeyState('A') & 0x8000) {
+            g_PlayerPos.x -= rightX * MOVE_SPEED * dt;
+            g_PlayerPos.z -= rightZ * MOVE_SPEED * dt;
+        }
+        if (GetAsyncKeyState('D') & 0x8000) {
+            g_PlayerPos.x += rightX * MOVE_SPEED * dt;
+            g_PlayerPos.z += rightZ * MOVE_SPEED * dt;
+        }
 
         // Jump (Space Bar)
         if ((GetAsyncKeyState(VK_SPACE) & 0x8000) && g_IsGrounded) {
@@ -582,7 +634,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         g_PlayerVelY += GRAVITY * dt;
         g_PlayerPos.y += g_PlayerVelY * dt;
 
-        // Main Ground Collision Check
+        // Ground Collision Check
         g_IsGrounded = false;
         if (g_PlayerPos.y <= 0.5f) {
             g_PlayerPos.y = 0.5f;
@@ -590,24 +642,24 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
             g_IsGrounded = true;
         }
 
-        // Cube-to-Cube Collision Check
+        // Static Cube Collision Resolution
         ResolveCubeCollision();
 
         ClearBuffers(0xFF87CEEB);
 
         // Render pass: Ground -> Shadows -> Cubes -> Light
         RenderGroundPlane(camPos, sY, cY, sP, cP);
-        RenderCubeShadow(g_PlayerPos, g_LightPos, camPos, sY, cY, sP, cP);
-        RenderCubeShadow(g_StaticCubePos, g_LightPos, camPos, sY, cY, sP, cP);
-        RenderCube(g_PlayerPos, g_LightPos, camPos, sY, cY, sP, cP);
-        RenderCube(g_StaticCubePos, g_LightPos, camPos, sY, cY, sP, cP);
+        RenderCubeShadow(g_PlayerPos, g_PlayerYaw, g_LightPos, camPos, sY, cY, sP, cP);
+        RenderCubeShadow(g_StaticCubePos, 0.0f, g_LightPos, camPos, sY, cY, sP, cP);
+        RenderCube(g_PlayerPos, g_PlayerYaw, g_LightPos, camPos, sY, cY, sP, cP);
+        RenderCube(g_StaticCubePos, 0.0f, g_LightPos, camPos, sY, cY, sP, cP);
         RenderLight(g_LightPos, camPos, sY, cY, sP, cP);
 
         StretchDIBits(hdc, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT,
                       0, 0, SCREEN_WIDTH, SCREEN_HEIGHT,
                       g_PixelBuffer, &g_BitmapInfo, DIB_RGB_COLORS, SRCCOPY);
 
-        Sleep(16);
+        //Sleep(16);
     }
 
     ReleaseDC(hwnd, hdc);
