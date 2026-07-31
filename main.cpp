@@ -54,6 +54,11 @@ float g_CamYaw = 0.0f;
 float g_CamPitch = 0.3f;
 float g_CamDistance = 6.0f;
 
+// Camera distance constraints
+const float MIN_CAM_DISTANCE = 2.0f;
+const float MAX_CAM_DISTANCE = 20.0f;
+const float ZOOM_SENSITIVITY = 0.005f;
+
 const float MOVE_SPEED = 4.0f;
 const float MOUSE_SENSITIVITY = 0.005f;
 
@@ -81,6 +86,15 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                 g_LastMousePos.x = currentX;
                 g_LastMousePos.y = currentY;
             }
+            return 0;
+        }
+        case WM_MOUSEWHEEL: {
+            short delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            g_CamDistance -= (float)delta * ZOOM_SENSITIVITY;
+            
+            // Clamp camera distance within bounds
+            if (g_CamDistance < MIN_CAM_DISTANCE) g_CamDistance = MIN_CAM_DISTANCE;
+            if (g_CamDistance > MAX_CAM_DISTANCE) g_CamDistance = MAX_CAM_DISTANCE;
             return 0;
         }
         case WM_CLOSE: case WM_DESTROY: { g_Running = false; PostQuitMessage(0); return 0; }
@@ -446,7 +460,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     RECT wr = { 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT };
     AdjustWindowRect(&wr, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE);
 
-    HWND hwnd = CreateWindowExA(0, wc.lpszClassName, "Dynamic Shadows & Face Shading (Flicker Fixed)",
+    HWND hwnd = CreateWindowExA(0, wc.lpszClassName, "Dynamic Shadows & Zoom Control",
                                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
                                CW_USEDEFAULT, CW_USEDEFAULT, wr.right - wr.left, wr.bottom - wr.top,
                                NULL, NULL, hInstance, NULL);
