@@ -1,1 +1,1 @@
-cl /EHsc /O2 main.cpp user32.lib gdi32.lib /Fe:canvas_game.exe
+cl /EHsc /O2 D:\CODING\cgame\main.cpp user32.lib gdi32.lib /Fe:D:\CODING\cgame\canvas_game.exe
