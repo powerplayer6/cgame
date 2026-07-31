@@ -1,0 +1,1 @@
+cl /EHsc /O2 main.cpp user32.lib gdi32.lib /Fe:canvas_game.exe
