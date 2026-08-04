@@ -32,7 +32,7 @@ static bool g_TPressedLastFrame = false;
 struct float3 { float x, y, z; };
 struct float2 { float x, y; };
 
-static float3 g_GroundVerts[17][17];
+static float3 g_GroundVerts[33][33]; // Expanded ground grid to fit stair range
 
 float3 g_CubeVertices[] = {
     {-0.5f, -0.5f, -0.5f}, { 0.5f, -0.5f, -0.5f}, { 0.5f,  0.5f, -0.5f}, {-0.5f,  0.5f, -0.5f},
@@ -43,19 +43,26 @@ struct Face { int v[4]; uint32_t color; };
 
 Face g_CubeFaces[] = {
     { {0, 1, 2, 3}, 0xFFE74C3C }, // Back
-    { {5, 4, 7, 6}, 0xFF2ECC71 }, // Front (FORWARD / GREEN FACE)
+    { {5, 4, 7, 6}, 0xFF2ECC71 }, // Front
     { {4, 0, 3, 7}, 0xFF3498DB }, // Left
     { {1, 5, 6, 2}, 0xFFF1C40F }, // Right
     { {4, 5, 1, 0}, 0xFF9B59B6 }, // Bottom
     { {3, 2, 6, 7}, 0xFFE67E22 }  // Top
 };
 
-float3 g_PlayerPos = { 0.0f, 0.5f, 0.0f };
+// Platform structure for the staircase
+struct Platform {
+    float3 pos;
+    float3 scale;
+    uint32_t color;
+};
+
+std::vector<Platform> g_StaircasePlatforms;
+
+float3 g_PlayerPos = { 3.0f, 0.5f, 0.0f }; // Spawn near the bottom of the staircase
 float g_PlayerYaw = 0.0f;
 float g_PlayerVelY = 0.0f;
 bool g_IsGrounded = true;
-
-float3 g_StaticCubePos = { 2.5f, 0.5f, 0.0f };
 
 float3 g_LightPos = { 1.0f, 3.0f, 1.0f };
 float g_LightOrbitAngle = 0.0f;
@@ -63,14 +70,14 @@ const float LIGHT_ORBIT_SPEED = 0.8f;
 
 float g_CamYaw = 0.0f;
 float g_CamPitch = 0.3f;
-float g_CamDistance = 6.0f;
+float g_CamDistance = 8.0f;
 
 const float MIN_CAM_DISTANCE = 2.0f;
-const float MAX_CAM_DISTANCE = 20.0f;
+const float MAX_CAM_DISTANCE = 30.0f;
 const float ZOOM_SENSITIVITY = 0.005f;
 
-const float MOVE_SPEED = 4.0f;
-const float JUMP_FORCE = 6.5f;
+const float MOVE_SPEED = 4.5f;
+const float JUMP_FORCE = 7.0f;
 const float GRAVITY    = -18.0f;
 const float MOUSE_SENSITIVITY = 0.005f;
 
@@ -136,6 +143,35 @@ void DrawTextOverlay(int x, int y, const char* text, uint32_t color, int scale =
         }
         curX += 6 * scale;
         text++;
+    }
+}
+
+void InitStaircase() {
+    int totalSteps = 18;
+    float radius = 3.5f;
+    float currentAngle = 0.0f;
+    float heightStep = 0.45f;
+    float currentY = 0.225f; // Platform half-heightoffset
+
+    for (int i = 0; i < totalSteps; ++i) {
+        Platform p;
+        p.pos = {
+            radius * cosf(currentAngle),
+            currentY,
+            radius * sinf(currentAngle)
+        };
+        p.scale = { 1.2f, 0.45f, 1.2f };
+        
+        // Color gradient up the staircase
+        uint8_t r = (uint8_t)(200 - i * 8);
+        uint8_t g = (uint8_t)(100 + i * 8);
+        uint8_t b = (uint8_t)(220 - i * 5);
+        p.color = (0xFF << 24) | (r << 16) | (g << 8) | b;
+
+        g_StaircasePlatforms.push_back(p);
+
+        currentAngle += 0.45f;
+        currentY += heightStep;
     }
 }
 
@@ -215,7 +251,11 @@ inline float EdgeFunction(float2 a, float2 b, float2 c) {
     return (c.x - a.x) * (b.y - a.y) - (c.y - a.y) * (b.x - a.x);
 }
 
-float3 TransformLocalToWorld(float3 v, float3 pos, float yaw) {
+float3 TransformLocalToWorld(float3 v, float3 pos, float yaw, float3 scale = {1.0f, 1.0f, 1.0f}) {
+    v.x *= scale.x;
+    v.y *= scale.y;
+    v.z *= scale.z;
+
     float s = sinf(yaw);
     float c = cosf(yaw);
     return {
@@ -437,10 +477,10 @@ std::vector<float3> ConvexHullXZ(const std::vector<float3>& points) {
 }
 
 void RenderCubeShadow(float3 cubePos, float yaw, float3 lightPos, float3 camPos,
-                      float sY, float cY, float sP, float cP) {
+                      float sY, float cY, float sP, float cP, float3 scale = {1.0f, 1.0f, 1.0f}) {
     std::vector<float3> projected;
     for (int i = 0; i < 8; ++i) {
-        float3 worldPt = TransformLocalToWorld(g_CubeVertices[i], cubePos, yaw);
+        float3 worldPt = TransformLocalToWorld(g_CubeVertices[i], cubePos, yaw, scale);
         if (worldPt.y > 0.001f && worldPt.y < lightPos.y) {
             projected.push_back(ProjectPointOntoGround(worldPt, lightPos));
         } else {
@@ -475,10 +515,10 @@ uint32_t ApplyLighting(uint32_t baseColor, float3 norm, float3 faceCenter, float
     return (0xFF << 24) | (r << 16) | (g << 8) | b;
 }
 
-void RenderCube(float3 position, float yaw, float3 lightPos, float3 camPos, float sY, float cY, float sP, float cP) {
+void RenderCube(float3 position, float yaw, float3 lightPos, float3 camPos, float sY, float cY, float sP, float cP, float3 scale = {1.0f, 1.0f, 1.0f}, uint32_t overrideColor = 0) {
     float3 camVerts[8];
     for (int i = 0; i < 8; i++) {
-        float3 worldPt = TransformLocalToWorld(g_CubeVertices[i], position, yaw);
+        float3 worldPt = TransformLocalToWorld(g_CubeVertices[i], position, yaw, scale);
         camVerts[i] = WorldToCamera(worldPt, camPos, sY, cY, sP, cP);
     }
 
@@ -496,6 +536,7 @@ void RenderCube(float3 position, float yaw, float3 lightPos, float3 camPos, floa
 
     for (int i = 0; i < 6; i++) {
         Face f = g_CubeFaces[i];
+        uint32_t faceBaseColor = (overrideColor != 0) ? overrideColor : f.color;
 
         float3 norm = {
             baseNormals[i].x * c - baseNormals[i].z * s,
@@ -504,12 +545,12 @@ void RenderCube(float3 position, float yaw, float3 lightPos, float3 camPos, floa
         };
 
         float3 faceCenter = {
-            position.x + norm.x * 0.5f,
-            position.y + norm.y * 0.5f,
-            position.z + norm.z * 0.5f
+            position.x + norm.x * 0.5f * scale.x,
+            position.y + norm.y * 0.5f * scale.y,
+            position.z + norm.z * 0.5f * scale.z
         };
 
-        uint32_t shadedColor = ApplyLighting(f.color, norm, faceCenter, lightPos);
+        uint32_t shadedColor = ApplyLighting(faceBaseColor, norm, faceCenter, lightPos);
 
         DrawClippedTriangle(camVerts[f.v[0]], camVerts[f.v[1]], camVerts[f.v[2]], shadedColor);
         DrawClippedTriangle(camVerts[f.v[0]], camVerts[f.v[2]], camVerts[f.v[3]], shadedColor);
@@ -517,8 +558,8 @@ void RenderCube(float3 position, float yaw, float3 lightPos, float3 camPos, floa
 }
 
 void RenderGroundPlane(float3 camPos, float sY, float cY, float sP, float cP) {
-    for (int z = 0; z < 16; z++) {
-        for (int x = 0; x < 16; x++) {
+    for (int z = 0; z < 32; z++) {
+        for (int x = 0; x < 32; x++) {
             uint32_t color = ((x + z) % 2 == 0) ? 0xFF27AE60 : 0xFF2ECC71;
 
             float3 v0 = g_GroundVerts[z][x];
@@ -538,7 +579,7 @@ void RenderGroundPlane(float3 camPos, float sY, float cY, float sP, float cP) {
 }
 
 void RenderLight(float3 lightPos, float3 camPos, float sY, float cY, float sP, float cP) {
-    float scale = 0.15f;
+    float scale = 0.25f;
     float3 camVerts[8];
     for (int i = 0; i < 8; ++i) {
         float3 worldPt = {
@@ -557,53 +598,64 @@ void RenderLight(float3 lightPos, float3 camPos, float sY, float cY, float sP, f
     }
 }
 
-void ResolveCubeCollision() {
-    const float size = 1.0f;
+void ResolvePlatformCollisions() {
+    const float pSize = 1.0f; // Player dimensions
 
-    float pMinX = g_PlayerPos.x - size * 0.5f;
-    float pMaxX = g_PlayerPos.x + size * 0.5f;
-    float pMinY = g_PlayerPos.y - size * 0.5f;
-    float pMaxY = g_PlayerPos.y + size * 0.5f;
-    float pMinZ = g_PlayerPos.z - size * 0.5f;
-    float pMaxZ = g_PlayerPos.z + size * 0.5f;
+    float pMinX = g_PlayerPos.x - pSize * 0.5f;
+    float pMaxX = g_PlayerPos.x + pSize * 0.5f;
+    float pMinY = g_PlayerPos.y - pSize * 0.5f;
+    float pMaxY = g_PlayerPos.y + pSize * 0.5f;
+    float pMinZ = g_PlayerPos.z - pSize * 0.5f;
+    float pMaxZ = g_PlayerPos.z + pSize * 0.5f;
 
-    float sMinX = g_StaticCubePos.x - size * 0.5f;
-    float sMaxX = g_StaticCubePos.x + size * 0.5f;
-    float sMinY = g_StaticCubePos.y - size * 0.5f;
-    float sMaxY = g_StaticCubePos.y + size * 0.5f;
-    float sMinZ = g_StaticCubePos.z - size * 0.5f;
-    float sMaxZ = g_StaticCubePos.z + size * 0.5f;
+    for (const auto& plat : g_StaircasePlatforms) {
+        float sMinX = plat.pos.x - plat.scale.x * 0.5f;
+        float sMaxX = plat.pos.x + plat.scale.x * 0.5f;
+        float sMinY = plat.pos.y - plat.scale.y * 0.5f;
+        float sMaxY = plat.pos.y + plat.scale.y * 0.5f;
+        float sMinZ = plat.pos.z - plat.scale.z * 0.5f;
+        float sMaxZ = plat.pos.z + plat.scale.z * 0.5f;
 
-    bool overlapX = pMaxX > sMinX && pMinX < sMaxX;
-    bool overlapY = pMaxY > sMinY && pMinY < sMaxY;
-    bool overlapZ = pMaxZ > sMinZ && pMinZ < sMaxZ;
+        bool overlapX = pMaxX > sMinX && pMinX < sMaxX;
+        bool overlapY = pMaxY > sMinY && pMinY < sMaxY;
+        bool overlapZ = pMaxZ > sMinZ && pMinZ < sMaxZ;
 
-    if (overlapX && overlapY && overlapZ) {
-        float overlapX_dist = (g_PlayerPos.x > g_StaticCubePos.x) ? (sMaxX - pMinX) : (pMaxX - sMinX);
-        float overlapY_dist = (g_PlayerPos.y > g_StaticCubePos.y) ? (sMaxY - pMinY) : (pMaxY - sMinY);
-        float overlapZ_dist = (g_PlayerPos.z > g_StaticCubePos.z) ? (sMaxZ - pMinZ) : (pMaxZ - sMinZ);
+        if (overlapX && overlapY && overlapZ) {
+            float overlapX_dist = (g_PlayerPos.x > plat.pos.x) ? (sMaxX - pMinX) : (pMaxX - sMinX);
+            float overlapY_dist = (g_PlayerPos.y > plat.pos.y) ? (sMaxY - pMinY) : (pMaxY - sMinY);
+            float overlapZ_dist = (g_PlayerPos.z > plat.pos.z) ? (sMaxZ - pMinZ) : (pMaxZ - sMinZ);
 
-        if (overlapY_dist < overlapX_dist && overlapY_dist < overlapZ_dist) {
-            if (g_PlayerPos.y > g_StaticCubePos.y && g_PlayerVelY <= 0.0f) {
-                g_PlayerPos.y = sMaxY + size * 0.5f;
-                g_PlayerVelY = 0.0f;
-                g_IsGrounded = true;
-            } else if (g_PlayerPos.y < g_StaticCubePos.y && g_PlayerVelY > 0.0f) {
-                g_PlayerPos.y = sMinY - size * 0.5f;
-                g_PlayerVelY = 0.0f;
+            if (overlapY_dist < overlapX_dist && overlapY_dist < overlapZ_dist) {
+                if (g_PlayerPos.y > plat.pos.y && g_PlayerVelY <= 0.0f) {
+                    g_PlayerPos.y = sMaxY + pSize * 0.5f;
+                    g_PlayerVelY = 0.0f;
+                    g_IsGrounded = true;
+                } else if (g_PlayerPos.y < plat.pos.y && g_PlayerVelY > 0.0f) {
+                    g_PlayerPos.y = sMinY - pSize * 0.5f;
+                    g_PlayerVelY = 0.0f;
+                }
+            } else if (overlapX_dist < overlapZ_dist) {
+                if (g_PlayerPos.x > plat.pos.x) g_PlayerPos.x = sMaxX + pSize * 0.5f;
+                else g_PlayerPos.x = sMinX - pSize * 0.5f;
+            } else {
+                if (g_PlayerPos.z > plat.pos.z) g_PlayerPos.z = sMaxZ + pSize * 0.5f;
+                else g_PlayerPos.z = sMinZ - pSize * 0.5f;
             }
-        } else if (overlapX_dist < overlapZ_dist) {
-            if (g_PlayerPos.x > g_StaticCubePos.x) g_PlayerPos.x = sMaxX + size * 0.5f;
-            else g_PlayerPos.x = sMinX - size * 0.5f;
-        } else {
-            if (g_PlayerPos.z > g_StaticCubePos.z) g_PlayerPos.z = sMaxZ + size * 0.5f;
-            else g_PlayerPos.z = sMinZ - size * 0.5f;
+
+            // Update bounding dimensions after push-out to handle multiple step intersections
+            pMinX = g_PlayerPos.x - pSize * 0.5f;
+            pMaxX = g_PlayerPos.x + pSize * 0.5f;
+            pMinY = g_PlayerPos.y - pSize * 0.5f;
+            pMaxY = g_PlayerPos.y + pSize * 0.5f;
+            pMinZ = g_PlayerPos.z - pSize * 0.5f;
+            pMaxZ = g_PlayerPos.z + pSize * 0.5f;
         }
     }
 }
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
     InitFont();
+    InitStaircase();
 
     WNDCLASSA wc = { 0 };
     wc.lpfnWndProc = WindowProc;
@@ -615,7 +667,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     RECT wr = { 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT };
     AdjustWindowRect(&wr, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE);
 
-    HWND hwnd = CreateWindowExA(0, wc.lpszClassName, "Dynamic Shadows, FPS Counter & Toggle",
+    HWND hwnd = CreateWindowExA(0, wc.lpszClassName, "Spiral Staircase Platformer Engine",
                                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
                                CW_USEDEFAULT, CW_USEDEFAULT, wr.right - wr.left, wr.bottom - wr.top,
                                NULL, NULL, hInstance, NULL);
@@ -632,9 +684,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     g_BitmapInfo.bmiHeader.biPlanes      = 1;
     g_BitmapInfo.bmiHeader.biBitCount    = 32;
 
-    for (int z = 0; z <= 16; z++) {
-        for (int x = 0; x <= 16; x++) {
-            g_GroundVerts[z][x] = { (float)x - 8.0f, 0.0f, (float)z - 8.0f };
+    for (int z = 0; z <= 32; z++) {
+        for (int x = 0; x <= 32; x++) {
+            g_GroundVerts[z][x] = { (float)x - 16.0f, 0.0f, (float)z - 16.0f };
         }
     }
 
@@ -674,11 +726,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         }
         g_TPressedLastFrame = tIsDown;
 
-        // Orbit light
+        // Orbit light around center axis
         g_LightOrbitAngle += LIGHT_ORBIT_SPEED * dt;
-        g_LightPos.x = 3.5f * cosf(g_LightOrbitAngle);
-        g_LightPos.z = 3.5f * sinf(g_LightOrbitAngle);
-        g_LightPos.y = 2.5f + 0.5f * sinf(g_LightOrbitAngle * 0.7f);
+        g_LightPos.x = 2.0f * cosf(g_LightOrbitAngle);
+        g_LightPos.z = 2.0f * sinf(g_LightOrbitAngle);
+        g_LightPos.y = 3.5f + 0.5f * sinf(g_LightOrbitAngle * 0.7f);
 
         float sY = sinf(-g_CamYaw);
         float cY = cosf(-g_CamYaw);
@@ -725,25 +777,36 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         g_PlayerPos.y += g_PlayerVelY * dt;
 
         g_IsGrounded = false;
+
+        // Ground floor check
         if (g_PlayerPos.y <= 0.5f) {
             g_PlayerPos.y = 0.5f;
             g_PlayerVelY = 0.0f;
             g_IsGrounded = true;
         }
 
-        ResolveCubeCollision();
+        ResolvePlatformCollisions();
 
         ClearBuffers(0xFF87CEEB);
 
         // Render Scene
         RenderGroundPlane(camPos, sY, cY, sP, cP);
+        
+        // Render Shadows for player & platforms
         RenderCubeShadow(g_PlayerPos, g_PlayerYaw, g_LightPos, camPos, sY, cY, sP, cP);
-        RenderCubeShadow(g_StaticCubePos, 0.0f, g_LightPos, camPos, sY, cY, sP, cP);
+        for (const auto& plat : g_StaircasePlatforms) {
+            RenderCubeShadow(plat.pos, 0.0f, g_LightPos, camPos, sY, cY, sP, cP, plat.scale);
+        }
+
+        // Render Cubes/Platforms
         RenderCube(g_PlayerPos, g_PlayerYaw, g_LightPos, camPos, sY, cY, sP, cP);
-        RenderCube(g_StaticCubePos, 0.0f, g_LightPos, camPos, sY, cY, sP, cP);
+        for (const auto& plat : g_StaircasePlatforms) {
+            RenderCube(plat.pos, 0.0f, g_LightPos, camPos, sY, cY, sP, cP, plat.scale, plat.color);
+        }
+
         RenderLight(g_LightPos, camPos, sY, cY, sP, cP);
 
-        // Draw HUD FPS Overlay
+        // Draw HUD Overlay
         char fpsString[64];
         snprintf(fpsString, sizeof(fpsString), "FPS: %d %s", currentFPS, g_CapFPS ? "[CAP]" : "[UNCAPPED]");
         DrawTextOverlay(SCREEN_WIDTH - 260, 15, fpsString, 0xFF00FF00, 2);
