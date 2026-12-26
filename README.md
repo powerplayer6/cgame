@@ -1,7 +1,12 @@
 # cgame
 
-<img width="802" height="632" alt="image" src="https://github.com/user-attachments/assets/d05833e4-6c32-40dd-b67f-d62e230f10b0" />
+<img width="802" height="632" alt="image" src="https://github.com/user-attachments/assets/c4126f8e-d21e-48b1-bb6c-17c0053c3fce" />
 
 stands for cube game btw it's not "C language" game, as it's in C++, duh
 
-you can move around with WASD, there's a tiny cubic sun shining upon you and your cube brother, you can pivot and rotate with the left and right mouse clicks and dragging, jump with space, that's 'bout it
+you can move around with WASD, spawn extra cubes, pivot and rotate with left and right mouse buttons, scroll wheel to zoom in and out, and space to jump up the staircase to collect coins
+additional controls are listed on the bottom of the screen and you can press `T` to uncap the FPS if desired
+
+<img width="962" height="596" alt="image" src="https://github.com/user-attachments/assets/527b0b8c-9650-4722-afd3-26c00c58a9b4" />
+
+also available is a PSP port, runnable on either PPSSPP emulator or CFW modded PSP consoles - move with the analog stick, control camera with DPAD and shoulder buttons, and summon cubes with the face buttons
