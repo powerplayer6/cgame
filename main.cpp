@@ -1,7 +1,7 @@
 // Spiral Staircase Platformer - PC version (Win32, software renderer)
 //
-// Build (MinGW):  g++ -O2 -std=c++17 spiral_pc.cpp -o spiral.exe -mwindows -static -lgdi32 -lwinmm
-// Build (MSVC):   cl /O2 /EHsc spiral_pc.cpp
+// Build (MinGW):  g++ -O2 -std=c++17 main.cpp -o spiral.exe -mwindows -static -lgdi32 -lwinmm
+// Build (MSVC):   cl /O2 /EHsc main.cpp
 //
 // Controls
 //   W A S D            move / strafe
@@ -12,7 +12,7 @@
 //   Mouse wheel        zoom
 //   F                  stress test: spawn 50 bouncing cubes (max 1000)
 //   C                  stress test: remove them all
-//   V                  stress test: cube shadows on/off
+//   V                  stress test: cycle cube shadows / collisions on and off
 //   R                  respawn (resets coins once you have them all)
 //   T                  toggle 60 FPS cap
 
@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
+#include <string.h>
 #include <algorithm>
 #include <initializer_list>
 
@@ -116,6 +117,8 @@ struct Bouncer { float3 pos, vel; Squash squash; uint32_t color; };
 static Bouncer g_Bouncers[MAX_STRESS];
 static int g_BouncerCount = 0;
 static bool g_BouncerShadows = true;
+static bool g_Collisions = true;
+static double g_PhysicsSum = 0.0; // ms spent on cube physics, for the HUD
 
 static float Clamp(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 static float Random(float lo, float hi) { return lo + (hi - lo) * (rand() / (float)RAND_MAX); }
@@ -168,6 +171,7 @@ static void InitFont() {
     SetChar('+', { 0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00 });
     SetChar('-', { 0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00 });
     SetChar('.', { 0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C });
+    SetChar('Y', { 0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04 });
     SetChar('!', { 0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04 });
 }
 
@@ -465,21 +469,152 @@ static void SpawnBouncers() {
     }
 }
 
+// Ground and arena walls
+static void CollideArena(Bouncer& b) {
+    if (fabsf(b.pos.x) > 15.5f) { b.vel.x = -b.vel.x; b.pos.x = copysignf(15.5f, b.pos.x); }
+    if (fabsf(b.pos.z) > 15.5f) { b.vel.z = -b.vel.z; b.pos.z = copysignf(15.5f, b.pos.z); }
+    if (b.pos.y <= STRESS_HALF) {
+        b.pos.y = STRESS_HALF;
+        if (b.vel.y < 0.0f) {
+            b.squash.v += b.vel.y * 0.6f; // squash on impact
+            b.vel.y = Random(5.0f, 10.0f);
+        }
+    }
+}
+
+// Bounce off a box that the cube cannot move (a stair or the player).
+static void CollideBox(Bouncer& b, const float3& c, const float3& half, const float3& boxVel) {
+    float dx = b.pos.x - c.x, dy = b.pos.y - c.y, dz = b.pos.z - c.z;
+    float ox = STRESS_HALF + half.x - fabsf(dx);
+    if (ox <= 0.0f) return;
+    float oz = STRESS_HALF + half.z - fabsf(dz);
+    if (oz <= 0.0f) return;
+    float oy = STRESS_HALF + half.y - fabsf(dy);
+    if (oy <= 0.0f) return;
+
+    if (oy < ox && oy < oz) {
+        if (dy > 0.0f) { // landed on top: hop again, with a nudge so it tumbles off
+            b.pos.y += oy;
+            if (b.vel.y < boxVel.y) {
+                b.squash.v += (b.vel.y - boxVel.y) * 0.6f;
+                b.vel.y = Random(3.0f, 7.0f) + fmaxf(boxVel.y, 0.0f);
+                b.vel.x += Random(-1.0f, 1.0f);
+                b.vel.z += Random(-1.0f, 1.0f);
+            }
+        } else {
+            b.pos.y -= oy;
+            if (b.vel.y > boxVel.y) b.vel.y = boxVel.y - (b.vel.y - boxVel.y);
+        }
+    } else if (ox < oz) {
+        float side = dx > 0.0f ? 1.0f : -1.0f;
+        b.pos.x += side * ox;
+        if ((b.vel.x - boxVel.x) * side < 0.0f) {
+            b.squash.v -= 1.5f;
+            b.vel.x = 2.0f * boxVel.x - b.vel.x + side;
+        }
+    } else {
+        float side = dz > 0.0f ? 1.0f : -1.0f;
+        b.pos.z += side * oz;
+        if ((b.vel.z - boxVel.z) * side < 0.0f) {
+            b.squash.v -= 1.5f;
+            b.vel.z = 2.0f * boxVel.z - b.vel.z + side;
+        }
+    }
+}
+
+// Two equal cubes: push them apart and exchange velocity along the contact axis.
+static void CollidePair(Bouncer& a, Bouncer& b) {
+    const float size = 2.0f * STRESS_HALF;
+    float dx = b.pos.x - a.pos.x, ox = size - fabsf(dx);
+    if (ox <= 0.0f) return;
+    float dz = b.pos.z - a.pos.z, oz = size - fabsf(dz);
+    if (oz <= 0.0f) return;
+    float dy = b.pos.y - a.pos.y, oy = size - fabsf(dy);
+    if (oy <= 0.0f) return;
+
+    float *pa, *pb, *va, *vb, d, overlap;
+    if (ox < oy && ox < oz) {
+        pa = &a.pos.x; pb = &b.pos.x; va = &a.vel.x; vb = &b.vel.x; d = dx; overlap = ox;
+    } else if (oy < oz) {
+        pa = &a.pos.y; pb = &b.pos.y; va = &a.vel.y; vb = &b.vel.y; d = dy; overlap = oy;
+    } else {
+        pa = &a.pos.z; pb = &b.pos.z; va = &a.vel.z; vb = &b.vel.z; d = dz; overlap = oz;
+    }
+
+    float side = d >= 0.0f ? 1.0f : -1.0f;
+    *pa -= side * overlap * 0.5f;
+    *pb += side * overlap * 0.5f;
+
+    float closing = (*va - *vb) * side;
+    if (closing <= 0.0f) return; // already separating
+    std::swap(*va, *vb);
+    float hit = fminf(closing * 0.25f, 2.0f);
+    a.squash.v -= hit;
+    b.squash.v -= hit;
+}
+
+// Broad phase: a grid over the ground with cells the size of one cube, so each
+// cube is only tested against cubes in the 3x3 cells around it.
+#define GRID 64
+static short g_CellHead[GRID * GRID];
+static short g_CellNext[MAX_STRESS];
+
+static int CellCoord(float v) {
+    int c = (int)((v + 16.0f) * (GRID / 32.0f));
+    return c < 1 ? 1 : (c > GRID - 2 ? GRID - 2 : c);
+}
+
+static void CollideBouncers() {
+    memset(g_CellHead, 0xFF, sizeof(g_CellHead)); // all -1 (empty)
+    for (int i = 0; i < g_BouncerCount; ++i) {
+        Bouncer& b = g_Bouncers[i];
+        int cx = CellCoord(b.pos.x), cz = CellCoord(b.pos.z);
+        // test against cubes already in the grid, so each pair is checked once
+        for (int z = cz - 1; z <= cz + 1; ++z)
+            for (int x = cx - 1; x <= cx + 1; ++x)
+                for (int j = g_CellHead[z * GRID + x]; j >= 0; j = g_CellNext[j])
+                    CollidePair(g_Bouncers[j], b);
+        g_CellNext[i] = g_CellHead[cz * GRID + cx];
+        g_CellHead[cz * GRID + cx] = (short)i;
+    }
+}
+
 static void UpdateBouncers(float dt) {
     for (int i = 0; i < g_BouncerCount; ++i) {
         Bouncer& b = g_Bouncers[i];
-        b.vel.y += GRAVITY * dt;
+        b.vel.y += -18.0f * dt;
+        // speed limits keep pile-ups from exploding
+        b.vel.x = fmaxf(-8.0f, fminf(8.0f, b.vel.x));
+        b.vel.y = fmaxf(-14.0f, fminf(11.0f, b.vel.y));
+        b.vel.z = fmaxf(-8.0f, fminf(8.0f, b.vel.z));
         b.pos.x += b.vel.x * dt;
         b.pos.y += b.vel.y * dt;
         b.pos.z += b.vel.z * dt;
-        if (fabsf(b.pos.x) > 15.5f) { b.vel.x = -b.vel.x; b.pos.x = copysignf(15.5f, b.pos.x); }
-        if (fabsf(b.pos.z) > 15.5f) { b.vel.z = -b.vel.z; b.pos.z = copysignf(15.5f, b.pos.z); }
-        if (b.pos.y <= STRESS_HALF) {
-            b.squash.v += b.vel.y * 0.6f;
-            b.pos.y = STRESS_HALF;
-            b.vel.y = Random(5.0f, 10.0f);
-        }
+        CollideArena(b);
         UpdateSquash(b.squash, b.vel.y, dt);
+    }
+    if (!g_Collisions || g_BouncerCount == 0) return;
+
+    CollideBouncers();
+
+    // The player pushes cubes around but is not pushed back
+    static float3 last = SPAWN;
+    float3 pv = { (g_PlayerPos.x - last.x) / dt, (g_PlayerPos.y - last.y) / dt,
+                  (g_PlayerPos.z - last.z) / dt };
+    last = g_PlayerPos;
+    if (fabsf(pv.x) + fabsf(pv.y) + fabsf(pv.z) > 30.0f) pv = { 0.0f, 0.0f, 0.0f }; // respawned
+    const float3 playerHalf = { 0.5f, 0.5f, 0.5f };
+    const float3 still = { 0.0f, 0.0f, 0.0f };
+
+    for (int i = 0; i < g_BouncerCount; ++i) {
+        Bouncer& b = g_Bouncers[i];
+        for (int k = 0; k < TOTAL_STEPS; ++k) {
+            const Platform& p = g_Platforms[k];
+            const float3 half = { p.scale.x * 0.5f, p.scale.y * 0.5f, p.scale.z * 0.5f };
+            CollideBox(b, p.pos, half, still);
+        }
+        CollideBox(b, g_PlayerPos, playerHalf, pv);
+        CollideArena(b); // nothing may be pushed through the floor or walls
     }
 }
 
@@ -524,7 +659,11 @@ static bool Update(HWND hwnd, float dt) {
     if (pressed('T')) { g_CapFPS = !g_CapFPS; changed = true; }
     if (pressed('F')) { SpawnBouncers(); changed = true; }
     if (pressed('C')) { g_BouncerCount = 0; changed = true; }
-    if (pressed('V')) { g_BouncerShadows = !g_BouncerShadows; changed = true; }
+    if (pressed('V')) { // cycles through all four combinations
+        g_BouncerShadows = !g_BouncerShadows;
+        if (g_BouncerShadows) g_Collisions = !g_Collisions;
+        changed = true;
+    }
     if (pressed('R')) {
         g_PlayerPos = SPAWN;
         g_PlayerVelY = 0.0f;
@@ -571,7 +710,12 @@ static bool Update(HWND hwnd, float dt) {
             ++g_CoinsTaken;
         }
     }
+    LARGE_INTEGER freq, start, end;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&start);
     UpdateBouncers(dt);
+    QueryPerformanceCounter(&end);
+    g_PhysicsSum += (double)(end.QuadPart - start.QuadPart) * 1000.0 / (double)freq.QuadPart;
 
     g_LightAngle += 0.8f * dt;
     g_LightPos = { 4.0f * cosf(g_LightAngle), 13.0f + 0.5f * sinf(g_LightAngle * 0.7f),
@@ -579,7 +723,7 @@ static bool Update(HWND hwnd, float dt) {
     return changed;
 }
 
-static void DrawHUD(int fps, int baseFps, float workMs) {
+static void DrawHUD(int fps, int baseFps, float workMs, float physicsMs) {
     char text[64];
     const uint32_t black = RGB8(0, 0, 0);
     snprintf(text, sizeof(text), "FPS: %d %s", fps, g_CapFPS ? "[CAP]" : "[UNCAPPED]");
@@ -587,14 +731,17 @@ static void DrawHUD(int fps, int baseFps, float workMs) {
     snprintf(text, sizeof(text), "COINS: %d/%d%s", g_CoinsTaken, COIN_COUNT,
              g_CoinsTaken == COIN_COUNT ? " ALL COINS!" : "");
     DrawText(10, 30, text, black);
-    snprintf(text, sizeof(text), "CUBES: %d  MS: %.1f%s", g_BouncerCount, workMs,
-             g_BouncerShadows ? "  SHADOWS" : "");
+    snprintf(text, sizeof(text), "CUBES: %d  MS: %.1f  PHYS: %.1f", g_BouncerCount, workMs,
+             physicsMs);
     DrawText(10, 50, text, black);
     if (g_BouncerCount > 0 && baseFps > 0) {
         snprintf(text, sizeof(text), "FPS CHANGE: %+d", fps - baseFps);
         DrawText(10, 70, text, black);
     }
-    DrawText(10, SCREEN_HEIGHT - 24, "F: +50 CUBES  C: CLEAR  V: SHADOWS", black);
+    snprintf(text, sizeof(text), "SHADOWS: %s  COLLIDE: %s", g_BouncerShadows ? "ON" : "OFF",
+             g_Collisions ? "ON" : "OFF");
+    DrawText(10, 90, text, black);
+    DrawText(10, SCREEN_HEIGHT - 24, "F: +50 CUBES  C: CLEAR  V: MODE", black);
 }
 
 static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -668,7 +815,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
 
     double last = seconds(), fpsStart = last, workSum = 0.0;
     int frames = 0, fps = 0, baseFps[2] = { 0, 0 };
-    float workMs = 0.0f;
+    float workMs = 0.0f, physicsMs = 0.0f;
     bool mixed = true;
 
     while (g_Running) {
@@ -687,6 +834,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             workMs = frames ? (float)(workSum / frames * 1000.0) : 0.0f;
             if (!mixed && g_BouncerCount == 0) baseFps[g_CapFPS] = fps;
             mixed = false;
+            physicsMs = frames ? (float)(g_PhysicsSum / frames) : 0.0f;
+            g_PhysicsSum = 0.0;
             workSum = 0.0;
             frames = 0;
             fpsStart = frameStart;
@@ -694,7 +843,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
 
         if (Update(hwnd, dt)) mixed = true;
         RenderScene();
-        DrawHUD(fps, baseFps[g_CapFPS], workMs);
+        DrawHUD(fps, baseFps[g_CapFPS], workMs, physicsMs);
         StretchDIBits(hdc, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT,
                       g_Pixels, &bmi, DIB_RGB_COLORS, SRCCOPY);
         workSum += seconds() - frameStart;
