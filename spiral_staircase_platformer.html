@@ -1,0 +1,1279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Spiral Staircase Platformer</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: #14171d;
+    color: #e6edf3;
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    gap: 12px;
+  }
+  .frame {
+    position: relative;
+    width: 800px;
+    max-width: 100%;
+    border-radius: 8px;
+    overflow: hidden;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.08);
+    background: #000;
+  }
+  canvas {
+    display: block;
+    width: 800px;
+    height: 600px;
+    max-width: 100%;
+    height: auto;
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+    cursor: grab;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  canvas:active {
+    cursor: grabbing;
+  }
+  .toolbar {
+    width: 800px;
+    max-width: 100%;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 13px;
+    color: #9ba6b2;
+  }
+  .actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border-radius: 6px;
+    border: 1px solid #2d3540;
+    background: #1f252e;
+    color: #e6edf3;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  .btn:hover {
+    background: #28303c;
+    border-color: #3d4756;
+  }
+  input[type="file"] {
+    display: none;
+  }
+  details {
+    width: 800px;
+    max-width: 100%;
+    background: #1b2028;
+    border: 1px solid #2a313c;
+    border-radius: 8px;
+    padding: 8px 14px;
+    font-size: 12px;
+    color: #b4bec9;
+  }
+  summary {
+    cursor: pointer;
+    font-weight: 600;
+    color: #dce3ea;
+    outline: none;
+  }
+  .controls-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 6px 18px;
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px solid #2a313c;
+  }
+  kbd {
+    display: inline-block;
+    padding: 1px 6px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    background: #262e39;
+    border: 1px solid #3a4452;
+    border-radius: 4px;
+    color: #e6edf3;
+  }
+  .status {
+    font-size: 12px;
+    color: #7ee787;
+  }
+</style>
+</head>
+<body>
+
+<div class="frame">
+  <canvas id="game" width="800" height="600"></canvas>
+</div>
+
+<div class="toolbar">
+  <div class="actions">
+    <label class="btn" title="Load original TEX1 face.tex or any PNG/JPG image">
+      Load face.tex / PNG
+      <input id="texInput" type="file" accept=".tex,image/*">
+    </label>
+    <button class="btn" id="resetTexBtn" type="button">Reset Default Face</button>
+    <span class="status" id="texStatus"></span>
+  </div>
+  <div>800&times;600 Software Rasterizer</div>
+</div>
+
+<details>
+  <summary>Controls Legend</summary>
+  <div class="controls-grid">
+    <div><kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> &mdash; Move / strafe</div>
+    <div><kbd>Space</kbd> &mdash; Jump</div>
+    <div><kbd>Left drag</kbd> &mdash; Orbit camera</div>
+    <div><kbd>Right drag</kbd> &mdash; Orbit camera &amp; turn player</div>
+    <div><kbd>Q</kbd> / <kbd>E</kbd> &mdash; Turn camera &amp; player</div>
+    <div><kbd>Wheel</kbd> &mdash; Zoom camera</div>
+    <div><kbd>F</kbd> &mdash; Spawn 50 bouncing cubes (max 1000)</div>
+    <div><kbd>C</kbd> &mdash; Clear all bouncing cubes</div>
+    <div><kbd>V</kbd> &mdash; Cycle shadows / collisions</div>
+    <div><kbd>R</kbd> &mdash; Respawn (resets coins if 10/10)</div>
+    <div><kbd>T</kbd> &mdash; Toggle 60 FPS cap</div>
+  </div>
+</details>
+
+<script>
+(() => {
+  'use strict';
+
+  // ---------------------------------------------------------------------------
+  // Constants & Framebuffer
+  // ---------------------------------------------------------------------------
+  const SCREEN_WIDTH = 800;
+  const SCREEN_HEIGHT = 600;
+  const SCREEN_CX = SCREEN_WIDTH * 0.5;
+  const SCREEN_CY = SCREEN_HEIGHT * 0.5;
+  const FOCAL = 450.0;
+  const NEAR_Z = 0.1;
+
+  // On little-endian systems, ImageData RGBA bytes map to Uint32 0xAABBGGRR.
+  // Keep helper RGB8(r,g,b) packing in ABGR order so we write directly to ImageData!
+  function RGB8(r, g, b) {
+    return (0xFF000000 | ((b & 0xFF) << 16) | ((g & 0xFF) << 8) | (r & 0xFF)) >>> 0;
+  }
+
+  const HAZE = RGB8(0xC8, 0xE1, 0xF0);
+  const SKY_TOP = RGB8(0x3A, 0x7B, 0xD5);
+  const PLAYER_PINK = RGB8(0xE7, 0x72, 0xA6);
+  const COLOR_BLACK = RGB8(0, 0, 0);
+  const COLOR_WHITE = RGB8(255, 255, 255);
+  const COLOR_YELLOW = RGB8(255, 255, 0);
+  const COLOR_GOLD = RGB8(0xFF, 0xD7, 0x00);
+  const COLOR_GROUND_A = RGB8(0x27, 0xAE, 0x60);
+  const COLOR_GROUND_B = RGB8(0x2E, 0xCC, 0x71);
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const imageData = ctx.createImageData(SCREEN_WIDTH, SCREEN_HEIGHT);
+  const g_Pixels = new Uint32Array(imageData.data.buffer);
+  const g_Depth = new Float32Array(SCREEN_WIDTH * SCREEN_HEIGHT);   // 1/z, larger = closer
+  const g_Stencil = new Uint8Array(SCREEN_WIDTH * SCREEN_HEIGHT);   // 0 none, 1 ground, 2 shadowed
+
+  // Prevent context menu so right-drag works seamlessly
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+  // ---------------------------------------------------------------------------
+  // Face Texture (Procedural 64x64 default + TEX1 / Image loader)
+  // ---------------------------------------------------------------------------
+  const g_FaceTexture = { w: 64, h: 64, pixels: new Uint32Array(64 * 64) };
+
+  function generateDefaultFaceTexture() {
+    const w = 64, h = 64;
+    const pixels = new Uint32Array(w * h);
+    pixels.fill(PLAYER_PINK);
+
+    const setPx = (x, y, c) => {
+      if (x >= 0 && x < w && y >= 0 && y < h) pixels[y * w + x] = c;
+    };
+    const fillRect = (x0, y0, x1, y1, c) => {
+      for (let y = y0; y <= y1; y++)
+        for (let x = x0; x <= x1; x++)
+          setPx(x, y, c);
+    };
+    const fillCircle = (cx, cy, r, c) => {
+      const r2 = r * r;
+      for (let y = Math.floor(cy - r); y <= Math.ceil(cy + r); y++) {
+        for (let x = Math.floor(cx - r); x <= Math.ceil(cx + r); x++) {
+          const dx = x - cx, dy = y - cy;
+          if (dx * dx + dy * dy <= r2) setPx(x, y, c);
+        }
+      }
+    };
+
+    // Subtle soft inner border
+    const borderCol = RGB8(0xD6, 0x5E, 0x94);
+    fillRect(0, 0, w - 1, 1, borderCol);
+    fillRect(0, h - 2, w - 1, h - 1, borderCol);
+    fillRect(0, 0, 1, h - 1, borderCol);
+    fillRect(w - 2, 0, w - 1, h - 1, borderCol);
+
+    // Rosy cheeks
+    const cheek = RGB8(0xF6, 0xA2, 0xC4);
+    fillCircle(13, 39, 5.2, cheek);
+    fillCircle(50, 39, 5.2, cheek);
+
+    // Dark expressive eyes
+    const eyeDark = RGB8(0x1E, 0x18, 0x24);
+    fillCircle(20, 27, 6.2, eyeDark);
+    fillCircle(43, 27, 6.2, eyeDark);
+
+    // White specular highlights
+    const white = RGB8(0xFF, 0xFF, 0xFF);
+    fillCircle(18, 24.5, 2.3, white);
+    fillCircle(41, 24.5, 2.3, white);
+    setPx(22, 29, white); setPx(23, 29, white);
+    setPx(45, 29, white); setPx(46, 29, white);
+
+    // Cute eyebrows
+    fillRect(16, 17, 23, 18, eyeDark);
+    fillRect(40, 17, 47, 18, eyeDark);
+
+    // Happy smile (quadratic curve)
+    for (let x = 23; x <= 40; x++) {
+      const t = (x - 31.5) / 8.5;
+      const y = Math.round(44 - t * t * 5.0);
+      fillRect(x, y, x, y + 2, eyeDark);
+    }
+
+    g_FaceTexture.w = w;
+    g_FaceTexture.h = h;
+    g_FaceTexture.pixels = pixels;
+  }
+
+  generateDefaultFaceTexture();
+
+  const texInput = document.getElementById('texInput');
+  const resetTexBtn = document.getElementById('resetTexBtn');
+  const texStatus = document.getElementById('texStatus');
+
+  function setStatus(msg) {
+    texStatus.textContent = msg;
+    if (msg) setTimeout(() => { if (texStatus.textContent === msg) texStatus.textContent = ''; }, 3000);
+  }
+
+  resetTexBtn.addEventListener('click', () => {
+    generateDefaultFaceTexture();
+    setStatus('Default 64x64 face loaded');
+  });
+
+  texInput.addEventListener('change', (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+
+    if (file.name.toLowerCase().endsWith('.tex')) {
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          const buf = new DataView(reader.result);
+          if (buf.byteLength < 16) throw new Error('File too small');
+          const magic = String.fromCharCode(
+            buf.getUint8(0), buf.getUint8(1), buf.getUint8(2), buf.getUint8(3)
+          );
+          if (magic !== 'TEX1') throw new Error('Invalid TEX1 header');
+          const w = buf.getUint16(4, true);
+          const h = buf.getUint16(6, true);
+          const format = buf.getUint16(8, true);
+          const isPow2 = (n) => n > 0 && n <= 512 && (n & (n - 1)) === 0;
+          if (format !== 0 || !isPow2(w) || !isPow2(h)) throw new Error('Unsupported TEX1 format/size');
+          if (buf.byteLength < 16 + w * h * 2) throw new Error('Truncated pixel data');
+
+          const pixels = new Uint32Array(w * h);
+          let off = 16;
+          for (let i = 0; i < w * h; i++, off += 2) {
+            const c = buf.getUint16(off, true);
+            const r = c & 31;
+            const g = (c >> 5) & 63;
+            const b = (c >> 11) & 31;
+            pixels[i] = RGB8((r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2));
+          }
+          g_FaceTexture.w = w;
+          g_FaceTexture.h = h;
+          g_FaceTexture.pixels = pixels;
+          setStatus(`Loaded ${file.name} (${w}x${h})`);
+        } catch (err) {
+          setStatus(`Error: ${err.message}`);
+        }
+      };
+      reader.readAsArrayBuffer(file);
+    } else {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        const w = Math.min(256, img.width || 64);
+        const h = Math.min(256, img.height || 64);
+        const off = document.createElement('canvas');
+        off.width = w;
+        off.height = h;
+        const octx = off.getContext('2d');
+        octx.drawImage(img, 0, 0, w, h);
+        const data = octx.getImageData(0, 0, w, h).data;
+        const pixels = new Uint32Array(w * h);
+        for (let i = 0; i < w * h; i++) {
+          pixels[i] = RGB8(data[i * 4], data[i * 4 + 1], data[i * 4 + 2]);
+        }
+        g_FaceTexture.w = w;
+        g_FaceTexture.h = h;
+        g_FaceTexture.pixels = pixels;
+        URL.revokeObjectURL(url);
+        setStatus(`Loaded ${file.name} (${w}x${h})`);
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        setStatus('Failed to load image');
+      };
+      img.src = url;
+    }
+    texInput.value = '';
+  });
+
+  // ---------------------------------------------------------------------------
+  // Geometry
+  // ---------------------------------------------------------------------------
+  const g_CubeVertices = [
+    { x: -0.5, y: -0.5, z: -0.5 }, { x:  0.5, y: -0.5, z: -0.5 },
+    { x:  0.5, y:  0.5, z: -0.5 }, { x: -0.5, y:  0.5, z: -0.5 },
+    { x: -0.5, y: -0.5, z:  0.5 }, { x:  0.5, y: -0.5, z:  0.5 },
+    { x:  0.5, y:  0.5, z:  0.5 }, { x: -0.5, y:  0.5, z:  0.5 }
+  ];
+
+  const g_CubeFaces = [
+    { v: [0, 1, 2, 3], normal: { x:  0, y:  0, z: -1 }, color: RGB8(0xE7, 0x4C, 0x3C) }, // Back
+    { v: [5, 4, 7, 6], normal: { x:  0, y:  0, z:  1 }, color: RGB8(0x2E, 0xCC, 0x71) }, // Front
+    { v: [4, 0, 3, 7], normal: { x: -1, y:  0, z:  0 }, color: RGB8(0x34, 0x98, 0xDB) }, // Left
+    { v: [1, 5, 6, 2], normal: { x:  1, y:  0, z:  0 }, color: RGB8(0xF1, 0xC4, 0x0F) }, // Right
+    { v: [4, 5, 1, 0], normal: { x:  0, y: -1, z:  0 }, color: RGB8(0x9B, 0x59, 0xB6) }, // Bottom
+    { v: [3, 2, 6, 7], normal: { x:  0, y:  1, z:  0 }, color: RGB8(0xE6, 0x7E, 0x22) }  // Top
+  ];
+
+  const TOTAL_STEPS = 18;
+  const g_Platforms = new Array(TOTAL_STEPS);
+
+  // ---------------------------------------------------------------------------
+  // Game State
+  // ---------------------------------------------------------------------------
+  const SPAWN = { x: 3.5, y: 0.5, z: -2.5 };
+  const g_PlayerPos = { x: SPAWN.x, y: SPAWN.y, z: SPAWN.z };
+  let g_PlayerYaw = 0.0;
+  let g_PlayerVelY = 0.0;
+  let g_IsGrounded = true;
+
+  const g_LightPos = { x: 4.0, y: 13.0, z: 0.0 };
+  let g_LightAngle = 0.0;
+
+  let g_CamYaw = 0.0;
+  let g_CamPitch = 0.35;
+  let g_CamDistance = 8.0;
+
+  let g_CapFPS = true;
+  let g_DragLeft = false;
+  let g_DragRight = false;
+  let g_LastMouseX = 0;
+  let g_LastMouseY = 0;
+
+  const MOVE_SPEED = 4.5;
+  const JUMP_FORCE = 7.0;
+  const GRAVITY = -18.0;
+  const TURN_SPEED = 2.2;
+  const MOUSE_SENSITIVITY = 0.005;
+
+  const g_PlayerSquash = { h: 1.0, v: 0.0 };
+
+  const COIN_COUNT = 10;
+  const g_Coins = new Array(COIN_COUNT);
+  let g_CoinsTaken = 0;
+  let g_CoinSpin = 0.0;
+
+  const MAX_STRESS = 1000;
+  const STRESS_STEP = 50;
+  const STRESS_HALF = 0.25;
+  const g_Bouncers = new Array(MAX_STRESS);
+  let g_BouncerCount = 0;
+  let g_BouncerShadows = true;
+  let g_Collisions = true;
+  let g_PhysicsSum = 0.0;
+
+  const clamp = (v, lo, hi) => (v < lo ? lo : (v > hi ? hi : v));
+  const randomRange = (lo, hi) => lo + (hi - lo) * Math.random();
+
+  // ---------------------------------------------------------------------------
+  // HUD Font (5x7 bitmap, exact copy from main.cpp)
+  // ---------------------------------------------------------------------------
+  const g_Font = Array.from({ length: 128 }, () => new Uint8Array(7));
+
+  function setChar(ch, rows) {
+    const code = ch.charCodeAt(0);
+    for (let i = 0; i < rows.length && i < 7; i++) g_Font[code][i] = rows[i];
+  }
+
+  function initFont() {
+    setChar('0', [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E]);
+    setChar('1', [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E]);
+    setChar('2', [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F]);
+    setChar('3', [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E]);
+    setChar('4', [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02]);
+    setChar('5', [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E]);
+    setChar('6', [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E]);
+    setChar('7', [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08]);
+    setChar('8', [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E]);
+    setChar('9', [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C]);
+    setChar('A', [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11]);
+    setChar('B', [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E]);
+    setChar('C', [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E]);
+    setChar('D', [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C]);
+    setChar('E', [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F]);
+    setChar('F', [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10]);
+    setChar('G', [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F]);
+    setChar('H', [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11]);
+    setChar('I', [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E]);
+    setChar('L', [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F]);
+    setChar('M', [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11]);
+    setChar('N', [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11]);
+    setChar('O', [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E]);
+    setChar('P', [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10]);
+    setChar('R', [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11]);
+    setChar('S', [0x0E, 0x11, 0x10, 0x0E, 0x01, 0x11, 0x0E]);
+    setChar('T', [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04]);
+    setChar('U', [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E]);
+    setChar('V', [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04]);
+    setChar('W', [0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0A]);
+    setChar(':', [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00]);
+    setChar('[', [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E]);
+    setChar(']', [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E]);
+    setChar('/', [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10]);
+    setChar('+', [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00]);
+    setChar('-', [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00]);
+    setChar('.', [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C]);
+    setChar('Y', [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04]);
+    setChar('!', [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04]);
+  }
+
+  function drawText(x, y, text, color) {
+    const scale = 2;
+    for (let k = 0; k < text.length; k++, x += 6 * scale) {
+      const glyph = g_Font[text.charCodeAt(k) & 127];
+      for (let row = 0; row < 7; row++) {
+        const bits = glyph[row];
+        if (!bits) continue;
+        for (let col = 0; col < 5; col++) {
+          if (!(bits & (1 << (4 - col)))) continue;
+          const bx = x + col * scale;
+          const by = y + row * scale;
+          for (let sy = 0; sy < scale; sy++) {
+            const py = by + sy;
+            if (py < 0 || py >= SCREEN_HEIGHT) continue;
+            const rowOff = py * SCREEN_WIDTH;
+            for (let sx = 0; sx < scale; sx++) {
+              const px = bx + sx;
+              if (px >= 0 && px < SCREEN_WIDTH) g_Pixels[rowOff + px] = color;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Renderer
+  // ---------------------------------------------------------------------------
+  const g_Camera = { pos: { x: 0, y: 0, z: 0 }, sY: 0, cY: 1, sP: 0, cP: 1 };
+  let g_FogStart = 13.0;
+  let g_FogEnd = 34.0;
+
+  function toCamera(p, out) {
+    const x = p.x - g_Camera.pos.x;
+    const y = p.y - g_Camera.pos.y;
+    const z = p.z - g_Camera.pos.z;
+    const x1 = x * g_Camera.cY - z * g_Camera.sY;
+    const z1 = x * g_Camera.sY + z * g_Camera.cY;
+    out.x = x1;
+    out.y = y * g_Camera.cP - z1 * g_Camera.sP;
+    out.z = y * g_Camera.sP + z1 * g_Camera.cP;
+  }
+
+  // t: 0..256
+  function mixColor(a, b, t) {
+    const inv = 256 - t;
+    const rb = ((((a & 0x00FF00FF) * inv) + ((b & 0x00FF00FF) * t)) >>> 8) & 0x00FF00FF;
+    const g  = ((((a & 0x0000FF00) * inv) + ((b & 0x0000FF00) * t)) >>> 8) & 0x0000FF00;
+    return (0xFF000000 | rb | g) >>> 0;
+  }
+
+  const FILL_SOLID = 0;
+  const FILL_GROUND = 1;
+  const FILL_SHADOW = 2;
+  const FILL_TEXTURED = 3;
+
+  function fillTriangle(mode, a, b, c, color) {
+    let area = (c.x - a.x) * (b.y - a.y) - (c.y - a.y) * (b.x - a.x);
+    if (area === 0.0) return;
+    if (area < 0.0) { const tmp = b; b = c; c = tmp; area = -area; }
+
+    let minX = Math.floor(Math.min(a.x, b.x, c.x));
+    let maxX = Math.ceil(Math.max(a.x, b.x, c.x));
+    let minY = Math.floor(Math.min(a.y, b.y, c.y));
+    let maxY = Math.ceil(Math.max(a.y, b.y, c.y));
+    if (minX < 0) minX = 0;
+    if (maxX >= SCREEN_WIDTH) maxX = SCREEN_WIDTH - 1;
+    if (minY < 0) minY = 0;
+    if (maxY >= SCREEN_HEIGHT) maxY = SCREEN_HEIGHT - 1;
+    if (minX > maxX || minY > maxY) return;
+
+    const px = minX + 0.5;
+    const py = minY + 0.5;
+    let w0Row = (px - b.x) * (c.y - b.y) - (py - b.y) * (c.x - b.x);
+    let w1Row = (px - c.x) * (a.y - c.y) - (py - c.y) * (a.x - c.x);
+    let w2Row = (px - a.x) * (b.y - a.y) - (py - a.y) * (b.x - a.x);
+    const dx0 = c.y - b.y, dx1 = a.y - c.y, dx2 = b.y - a.y;
+    const dy0 = b.x - c.x, dy1 = c.x - a.x, dy2 = a.x - b.x;
+    const invArea = 1.0 / area;
+    const fogScale = 256.0 / (g_FogEnd - g_FogStart);
+
+    const texW = g_FaceTexture.w;
+    const texH = g_FaceTexture.h;
+    const texPx = g_FaceTexture.pixels;
+    const lightLevel = (color & 0xFF) + 1;
+
+    for (let y = minY; y <= maxY; y++, w0Row += dy0, w1Row += dy1, w2Row += dy2) {
+      let w0 = w0Row, w1 = w1Row, w2 = w2Row;
+      let idx = y * SCREEN_WIDTH + minX;
+      for (let x = minX; x <= maxX; x++, idx++, w0 += dx0, w1 += dx1, w2 += dx2) {
+        if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+
+        if (mode === FILL_SHADOW) {
+          if (g_Stencil[idx] !== 1) continue;
+          g_Stencil[idx] = 2;
+          g_Pixels[idx] = mixColor(g_Pixels[idx], 0, 140);
+          continue;
+        }
+
+        const iz = (w0 * a.iz + w1 * b.iz + w2 * c.iz) * invArea;
+        if (iz <= g_Depth[idx]) continue;
+        g_Depth[idx] = iz;
+
+        let src = color;
+        if (mode === FILL_TEXTURED) {
+          const u = (w0 * a.uz + w1 * b.uz + w2 * c.uz) * invArea / iz;
+          const v = (w0 * a.vz + w1 * b.vz + w2 * c.vz) * invArea / iz;
+          let tx = Math.floor(u * texW);
+          let ty = Math.floor(v * texH);
+          if (tx < 0) tx = 0; else if (tx >= texW) tx = texW - 1;
+          if (ty < 0) ty = 0; else if (ty >= texH) ty = texH - 1;
+          const texel = texPx[ty * texW + tx];
+          const rb = (((texel & 0x00FF00FF) * lightLevel) >>> 8) & 0x00FF00FF;
+          const g  = (((texel & 0x0000FF00) * lightLevel) >>> 8) & 0x0000FF00;
+          src = (0xFF000000 | rb | g) >>> 0;
+        }
+
+        const fog = (1.0 / iz - g_FogStart) * fogScale;
+        g_Pixels[idx] = fog <= 0.0 ? src : mixColor(src, HAZE, fog >= 256.0 ? 256 : (fog | 0));
+        if (mode === FILL_GROUND) g_Stencil[idx] = 1;
+      }
+    }
+  }
+
+  // Reusable clipped polygon buffer
+  const polyBuf = Array.from({ length: 12 }, () => ({ x: 0, y: 0, iz: 0, uz: 0, vz: 0 }));
+
+  function drawPolygon(mode, verts, n, color, uv) {
+    let count = 0;
+    for (let i = 0; i < n; i++) {
+      const j = (i + n - 1) % n;
+      const cur = verts[i];
+      const prev = verts[j];
+      const cu = uv ? uv[i][0] : 0.0;
+      const cv = uv ? uv[i][1] : 0.0;
+      const pu = uv ? uv[j][0] : 0.0;
+      const pv = uv ? uv[j][1] : 0.0;
+      const curIn = cur.z >= NEAR_Z;
+      const prevIn = prev.z >= NEAR_Z;
+
+      if (curIn !== prevIn) {
+        const t = (NEAR_Z - prev.z) / (cur.z - prev.z);
+        const iz = 1.0 / NEAR_Z;
+        const p = polyBuf[count++];
+        p.x = (prev.x + t * (cur.x - prev.x)) * FOCAL * iz + SCREEN_CX;
+        p.y = -(prev.y + t * (cur.y - prev.y)) * FOCAL * iz + SCREEN_CY;
+        p.iz = iz;
+        p.uz = (pu + t * (cu - pu)) * iz;
+        p.vz = (pv + t * (cv - pv)) * iz;
+      }
+      if (curIn) {
+        const iz = 1.0 / cur.z;
+        const p = polyBuf[count++];
+        p.x = cur.x * FOCAL * iz + SCREEN_CX;
+        p.y = -cur.y * FOCAL * iz + SCREEN_CY;
+        p.iz = iz;
+        p.uz = cu * iz;
+        p.vz = cv * iz;
+      }
+    }
+    for (let i = 1; i + 1 < count; i++) {
+      fillTriangle(mode, polyBuf[0], polyBuf[i], polyBuf[i + 1], color);
+    }
+  }
+
+  function drawSky() {
+    const horizon = SCREEN_CY - FOCAL * Math.tan(g_CamPitch);
+    const startY = horizon - 330.0;
+    for (let y = 0; y < SCREEN_HEIGHT; y++) {
+      const t = clamp((y - startY) / 330.0, 0.0, 1.0);
+      const col = mixColor(SKY_TOP, HAZE, (t * 256) | 0);
+      g_Pixels.fill(col, y * SCREEN_WIDTH, (y + 1) * SCREEN_WIDTH);
+    }
+    g_Depth.fill(0.0);
+    g_Stencil.fill(0);
+  }
+
+  const g_GroundCam = Array.from({ length: 33 }, () =>
+    Array.from({ length: 33 }, () => ({ x: 0, y: 0, z: 0 }))
+  );
+  const g_QuadBuf = new Array(4);
+
+  function drawGround() {
+    for (let z = 0; z <= 32; z++) {
+      for (let x = 0; x <= 32; x++) {
+        toCamera({ x: x - 16.0, y: 0.0, z: z - 16.0 }, g_GroundCam[z][x]);
+      }
+    }
+    for (let z = 0; z < 32; z++) {
+      for (let x = 0; x < 32; x++) {
+        g_QuadBuf[0] = g_GroundCam[z][x];
+        g_QuadBuf[1] = g_GroundCam[z][x + 1];
+        g_QuadBuf[2] = g_GroundCam[z + 1][x + 1];
+        g_QuadBuf[3] = g_GroundCam[z + 1][x];
+        const color = ((x + z) & 1) === 0 ? COLOR_GROUND_A : COLOR_GROUND_B;
+        drawPolygon(FILL_GROUND, g_QuadBuf, 4, color, null);
+      }
+    }
+  }
+
+  function shadeColor(color, k) {
+    const r = (color & 0xFF) * k;
+    const g = ((color >>> 8) & 0xFF) * k;
+    const b = ((color >>> 16) & 0xFF) * k;
+    return RGB8(r | 0, g | 0, b | 0);
+  }
+
+  const FACE_UV = [[0, 1], [1, 1], [1, 0], [0, 0]];
+  const g_CubeCam = Array.from({ length: 8 }, () => ({ x: 0, y: 0, z: 0 }));
+
+  function drawCube(pos, yaw, scale, color, lit, hasFace = false) {
+    const s = Math.sin(yaw);
+    const c = Math.cos(yaw);
+    for (let i = 0; i < 8; i++) {
+      const v = g_CubeVertices[i];
+      const vx = v.x * scale.x;
+      const vy = v.y * scale.y;
+      const vz = v.z * scale.z;
+      const wx = vx * c - vz * s + pos.x;
+      const wy = vy + pos.y;
+      const wz = vx * s + vz * c + pos.z;
+      toCamera({ x: wx, y: wy, z: wz }, g_CubeCam[i]);
+    }
+
+    for (let i = 0; i < 6; i++) {
+      const f = g_CubeFaces[i];
+      const nx = f.normal.x * c - f.normal.z * s;
+      const ny = f.normal.y;
+      const nz = f.normal.x * s + f.normal.z * c;
+      const cx = pos.x + nx * 0.5 * scale.x;
+      const cy = pos.y + ny * 0.5 * scale.y;
+      const cz = pos.z + nz * 0.5 * scale.z;
+
+      if (nx * (g_Camera.pos.x - cx) + ny * (g_Camera.pos.y - cy) + nz * (g_Camera.pos.z - cz) <= 0.0) {
+        continue;
+      }
+
+      const textured = hasFace && i === 1 && g_FaceTexture.pixels !== null;
+      let col = textured ? COLOR_WHITE : (color ? color : f.color);
+      if (lit) {
+        const dx = g_LightPos.x - cx;
+        const dy = g_LightPos.y - cy;
+        const dz = g_LightPos.z - cz;
+        const len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        const dot = len > 0.0001 ? (nx * dx + ny * dy + nz * dz) / len : 0.0;
+        col = shadeColor(col, clamp(dot, 0.35, 1.0));
+      }
+
+      g_QuadBuf[0] = g_CubeCam[f.v[0]];
+      g_QuadBuf[1] = g_CubeCam[f.v[1]];
+      g_QuadBuf[2] = g_CubeCam[f.v[2]];
+      g_QuadBuf[3] = g_CubeCam[f.v[3]];
+      if (textured) {
+        drawPolygon(FILL_TEXTURED, g_QuadBuf, 4, col, FACE_UV);
+      } else {
+        drawPolygon(FILL_SOLID, g_QuadBuf, 4, col, null);
+      }
+    }
+  }
+
+  function cross2D(o, a, b) {
+    return (a.x - o.x) * (b.z - o.z) - (a.z - o.z) * (b.x - o.x);
+  }
+
+  const g_ShadowPts = Array.from({ length: 8 }, () => ({ x: 0, y: 0, z: 0 }));
+  const g_ShadowHull = new Array(17);
+  const g_ShadowCam = Array.from({ length: 8 }, () => ({ x: 0, y: 0, z: 0 }));
+
+  function drawShadow(pos, yaw, scale) {
+    const s = Math.sin(yaw);
+    const c = Math.cos(yaw);
+    for (let i = 0; i < 8; i++) {
+      const v = g_CubeVertices[i];
+      const vx = v.x * scale.x;
+      const vy = v.y * scale.y;
+      const vz = v.z * scale.z;
+      const px = vx * c - vz * s + pos.x;
+      const py = vy + pos.y;
+      const pz = vx * s + vz * c + pos.z;
+      if (py >= g_LightPos.y - 0.5) return;
+      const t = g_LightPos.y / (g_LightPos.y - (py > 0.0 ? py : 0.0));
+      const sp = g_ShadowPts[i];
+      sp.x = g_LightPos.x + t * (px - g_LightPos.x);
+      sp.y = 0.0;
+      sp.z = g_LightPos.z + t * (pz - g_LightPos.z);
+    }
+
+    g_ShadowPts.sort((a, b) => (a.x !== b.x ? a.x - b.x : a.z - b.z));
+
+    let n = 0;
+    for (let i = 0; i < 8; i++) {
+      while (n >= 2 && cross2D(g_ShadowHull[n - 2], g_ShadowHull[n - 1], g_ShadowPts[i]) <= 0) n--;
+      g_ShadowHull[n++] = g_ShadowPts[i];
+    }
+    const lower = n + 1;
+    for (let i = 6; i >= 0; i--) {
+      while (n >= lower && cross2D(g_ShadowHull[n - 2], g_ShadowHull[n - 1], g_ShadowPts[i]) <= 0) n--;
+      g_ShadowHull[n++] = g_ShadowPts[i];
+    }
+    n--;
+    if (n < 3 || n > 8) return;
+
+    for (let i = 0; i < n; i++) toCamera(g_ShadowHull[i], g_ShadowCam[i]);
+    drawPolygon(FILL_SHADOW, g_ShadowCam, n, 0, null);
+  }
+
+  const g_TmpPos = { x: 0, y: 0, z: 0 };
+  const g_TmpScale = { x: 0, y: 0, z: 0 };
+  const LIGHT_SCALE = { x: 0.25, y: 0.25, z: 0.25 };
+  const COIN_SCALE = { x: 0.35, y: 0.35, z: 0.12 };
+
+  function renderScene() {
+    g_Camera.pos.x = g_PlayerPos.x + g_CamDistance * Math.sin(g_CamYaw) * Math.cos(g_CamPitch);
+    g_Camera.pos.y = g_PlayerPos.y + g_CamDistance * Math.sin(g_CamPitch);
+    g_Camera.pos.z = g_PlayerPos.z - g_CamDistance * Math.cos(g_CamYaw) * Math.cos(g_CamPitch);
+    g_Camera.sY = Math.sin(-g_CamYaw);
+    g_Camera.cY = Math.cos(-g_CamYaw);
+    g_Camera.sP = Math.sin(-g_CamPitch);
+    g_Camera.cP = Math.cos(-g_CamPitch);
+    g_FogStart = g_CamDistance + 5.0;
+    g_FogEnd = g_CamDistance + 26.0;
+
+    drawSky();
+    drawGround();
+
+    const h = g_PlayerSquash.h;
+    const w = 1.0 / Math.sqrt(h);
+    const bodyScale = { x: w, y: h, z: w };
+    const bodyPos = { x: g_PlayerPos.x, y: g_PlayerPos.y - 0.5 + h * 0.5, z: g_PlayerPos.z };
+
+    drawShadow(bodyPos, g_PlayerYaw, bodyScale);
+    for (let i = 0; i < TOTAL_STEPS; i++) {
+      drawShadow(g_Platforms[i].pos, 0.0, g_Platforms[i].scale);
+    }
+    if (g_BouncerShadows) {
+      for (let i = 0; i < g_BouncerCount; i++) {
+        const b = g_Bouncers[i];
+        const bh = 2.0 * STRESS_HALF * b.squash.h;
+        const bw = 2.0 * STRESS_HALF / Math.sqrt(b.squash.h);
+        g_TmpPos.x = b.pos.x; g_TmpPos.y = b.pos.y - STRESS_HALF + bh * 0.5; g_TmpPos.z = b.pos.z;
+        g_TmpScale.x = bw; g_TmpScale.y = bh; g_TmpScale.z = bw;
+        drawShadow(g_TmpPos, 0.0, g_TmpScale);
+      }
+    }
+
+    drawCube(bodyPos, g_PlayerYaw, bodyScale, PLAYER_PINK, true, true);
+    for (let i = 0; i < TOTAL_STEPS; i++) {
+      const p = g_Platforms[i];
+      drawCube(p.pos, 0.0, p.scale, p.color, true, false);
+    }
+    drawCube(g_LightPos, 0.0, LIGHT_SCALE, COLOR_YELLOW, false, false);
+
+    for (let i = 0; i < COIN_COUNT; i++) {
+      const coin = g_Coins[i];
+      if (coin.taken) continue;
+      g_TmpPos.x = coin.pos.x;
+      g_TmpPos.y = coin.pos.y + 0.1 * Math.sin(g_CoinSpin + i);
+      g_TmpPos.z = coin.pos.z;
+      drawCube(g_TmpPos, g_CoinSpin, COIN_SCALE, COLOR_GOLD, true, false);
+    }
+
+    for (let i = 0; i < g_BouncerCount; i++) {
+      const b = g_Bouncers[i];
+      const bh = 2.0 * STRESS_HALF * b.squash.h;
+      const bw = 2.0 * STRESS_HALF / Math.sqrt(b.squash.h);
+      g_TmpPos.x = b.pos.x; g_TmpPos.y = b.pos.y - STRESS_HALF + bh * 0.5; g_TmpPos.z = b.pos.z;
+      g_TmpScale.x = bw; g_TmpScale.y = bh; g_TmpScale.z = bw;
+      drawCube(g_TmpPos, 0.0, g_TmpScale, b.color, true, false);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Game Logic & Physics
+  // ---------------------------------------------------------------------------
+  function updateSquash(q, velY, dt) {
+    const target = 1.0 + Math.min(Math.abs(velY) * 0.04, 0.3);
+    q.v += ((target - q.h) * 220.0 - q.v * 14.0) * dt;
+    q.h += q.v * dt;
+    if (q.h < 0.5) { q.h = 0.5; q.v = 0.0; }
+    if (q.h > 1.5) { q.h = 1.5; q.v = 0.0; }
+  }
+
+  function initStaircase() {
+    let angle = 0.0;
+    let height = 0.225;
+    for (let i = 0; i < TOTAL_STEPS; i++, angle += 0.45, height += 0.45) {
+      g_Platforms[i] = {
+        pos: { x: 3.5 * Math.cos(angle), y: height, z: 3.5 * Math.sin(angle) },
+        scale: { x: 1.2, y: 0.45, z: 1.2 },
+        color: RGB8(200 - i * 8, 100 + i * 8, 220 - i * 5)
+      };
+    }
+  }
+
+  function initCoins() {
+    for (let i = 0; i < COIN_COUNT - 1; i++) {
+      const p = g_Platforms[i * 2 + 1].pos;
+      g_Coins[i] = { pos: { x: p.x, y: p.y + 0.7, z: p.z }, taken: false };
+    }
+    g_Coins[COIN_COUNT - 1] = { pos: { x: 0.0, y: 0.5, z: 0.0 }, taken: false };
+    g_CoinsTaken = 0;
+  }
+
+  function spawnBouncers() {
+    for (let i = 0; i < STRESS_STEP && g_BouncerCount < MAX_STRESS; i++) {
+      g_Bouncers[g_BouncerCount++] = {
+        pos: { x: randomRange(-12.0, 12.0), y: randomRange(3.0, 10.0), z: randomRange(-12.0, 12.0) },
+        vel: { x: randomRange(-2.0, 2.0), y: 0.0, z: randomRange(-2.0, 2.0) },
+        squash: { h: 1.0, v: 0.0 },
+        color: g_CubeFaces[(Math.random() * 6) | 0].color
+      };
+    }
+  }
+
+  function collideArena(b) {
+    if (Math.abs(b.pos.x) > 15.5) { b.vel.x = -b.vel.x; b.pos.x = b.pos.x < 0 ? -15.5 : 15.5; }
+    if (Math.abs(b.pos.z) > 15.5) { b.vel.z = -b.vel.z; b.pos.z = b.pos.z < 0 ? -15.5 : 15.5; }
+    if (b.pos.y <= STRESS_HALF) {
+      b.pos.y = STRESS_HALF;
+      if (b.vel.y < 0.0) {
+        b.squash.v += b.vel.y * 0.6;
+        b.vel.y = randomRange(5.0, 10.0);
+      }
+    }
+  }
+
+  function collideBox(b, c, hx, hy, hz, vx, vy, vz) {
+    const dx = b.pos.x - c.x, dy = b.pos.y - c.y, dz = b.pos.z - c.z;
+    const ox = STRESS_HALF + hx - Math.abs(dx);
+    if (ox <= 0.0) return;
+    const oz = STRESS_HALF + hz - Math.abs(dz);
+    if (oz <= 0.0) return;
+    const oy = STRESS_HALF + hy - Math.abs(dy);
+    if (oy <= 0.0) return;
+
+    if (oy < ox && oy < oz) {
+      if (dy > 0.0) {
+        b.pos.y += oy;
+        if (b.vel.y < vy) {
+          b.squash.v += (b.vel.y - vy) * 0.6;
+          b.vel.y = randomRange(3.0, 7.0) + Math.max(vy, 0.0);
+          b.vel.x += randomRange(-1.0, 1.0);
+          b.vel.z += randomRange(-1.0, 1.0);
+        }
+      } else {
+        b.pos.y -= oy;
+        if (b.vel.y > vy) b.vel.y = vy - (b.vel.y - vy);
+      }
+    } else if (ox < oz) {
+      const side = dx > 0.0 ? 1.0 : -1.0;
+      b.pos.x += side * ox;
+      if ((b.vel.x - vx) * side < 0.0) {
+        b.squash.v -= 1.5;
+        b.vel.x = 2.0 * vx - b.vel.x + side;
+      }
+    } else {
+      const side = dz > 0.0 ? 1.0 : -1.0;
+      b.pos.z += side * oz;
+      if ((b.vel.z - vz) * side < 0.0) {
+        b.squash.v -= 1.5;
+        b.vel.z = 2.0 * vz - b.vel.z + side;
+      }
+    }
+  }
+
+  function collidePair(a, b) {
+    const size = 2.0 * STRESS_HALF;
+    const dx = b.pos.x - a.pos.x, ox = size - Math.abs(dx);
+    if (ox <= 0.0) return;
+    const dz = b.pos.z - a.pos.z, oz = size - Math.abs(dz);
+    if (oz <= 0.0) return;
+    const dy = b.pos.y - a.pos.y, oy = size - Math.abs(dy);
+    if (oy <= 0.0) return;
+
+    if (ox < oy && ox < oz) {
+      const side = dx >= 0.0 ? 1.0 : -1.0;
+      a.pos.x -= side * ox * 0.5;
+      b.pos.x += side * ox * 0.5;
+      const closing = (a.vel.x - b.vel.x) * side;
+      if (closing <= 0.0) return;
+      const t = a.vel.x; a.vel.x = b.vel.x; b.vel.x = t;
+      const hit = Math.min(closing * 0.25, 2.0);
+      a.squash.v -= hit; b.squash.v -= hit;
+    } else if (oy < oz) {
+      const side = dy >= 0.0 ? 1.0 : -1.0;
+      a.pos.y -= side * oy * 0.5;
+      b.pos.y += side * oy * 0.5;
+      const closing = (a.vel.y - b.vel.y) * side;
+      if (closing <= 0.0) return;
+      const t = a.vel.y; a.vel.y = b.vel.y; b.vel.y = t;
+      const hit = Math.min(closing * 0.25, 2.0);
+      a.squash.v -= hit; b.squash.v -= hit;
+    } else {
+      const side = dz >= 0.0 ? 1.0 : -1.0;
+      a.pos.z -= side * oz * 0.5;
+      b.pos.z += side * oz * 0.5;
+      const closing = (a.vel.z - b.vel.z) * side;
+      if (closing <= 0.0) return;
+      const t = a.vel.z; a.vel.z = b.vel.z; b.vel.z = t;
+      const hit = Math.min(closing * 0.25, 2.0);
+      a.squash.v -= hit; b.squash.v -= hit;
+    }
+  }
+
+  const GRID = 64;
+  const g_CellHead = new Int16Array(GRID * GRID);
+  const g_CellNext = new Int16Array(MAX_STRESS);
+
+  function cellCoord(v) {
+    const c = ((v + 16.0) * (GRID / 32.0)) | 0;
+    return c < 1 ? 1 : (c > GRID - 2 ? GRID - 2 : c);
+  }
+
+  function collideBouncers() {
+    g_CellHead.fill(-1);
+    for (let i = 0; i < g_BouncerCount; i++) {
+      const b = g_Bouncers[i];
+      const cx = cellCoord(b.pos.x);
+      const cz = cellCoord(b.pos.z);
+      for (let z = cz - 1; z <= cz + 1; z++) {
+        const row = z * GRID;
+        for (let x = cx - 1; x <= cx + 1; x++) {
+          for (let j = g_CellHead[row + x]; j >= 0; j = g_CellNext[j]) {
+            collidePair(g_Bouncers[j], b);
+          }
+        }
+      }
+      const idx = cz * GRID + cx;
+      g_CellNext[i] = g_CellHead[idx];
+      g_CellHead[idx] = i;
+    }
+  }
+
+  const g_LastPlayerPos = { x: SPAWN.x, y: SPAWN.y, z: SPAWN.z };
+
+  function updateBouncers(dt) {
+    for (let i = 0; i < g_BouncerCount; i++) {
+      const b = g_Bouncers[i];
+      b.vel.y += -18.0 * dt;
+      b.vel.x = Math.max(-8.0, Math.min(8.0, b.vel.x));
+      b.vel.y = Math.max(-14.0, Math.min(11.0, b.vel.y));
+      b.vel.z = Math.max(-8.0, Math.min(8.0, b.vel.z));
+      b.pos.x += b.vel.x * dt;
+      b.pos.y += b.vel.y * dt;
+      b.pos.z += b.vel.z * dt;
+      collideArena(b);
+      updateSquash(b.squash, b.vel.y, dt);
+    }
+    if (!g_Collisions || g_BouncerCount === 0) return;
+
+    collideBouncers();
+
+    let pvx = (g_PlayerPos.x - g_LastPlayerPos.x) / dt;
+    let pvy = (g_PlayerPos.y - g_LastPlayerPos.y) / dt;
+    let pvz = (g_PlayerPos.z - g_LastPlayerPos.z) / dt;
+    g_LastPlayerPos.x = g_PlayerPos.x;
+    g_LastPlayerPos.y = g_PlayerPos.y;
+    g_LastPlayerPos.z = g_PlayerPos.z;
+    if (Math.abs(pvx) + Math.abs(pvy) + Math.abs(pvz) > 30.0) {
+      pvx = 0; pvy = 0; pvz = 0;
+    }
+
+    for (let i = 0; i < g_BouncerCount; i++) {
+      const b = g_Bouncers[i];
+      for (let k = 0; k < TOTAL_STEPS; k++) {
+        const p = g_Platforms[k];
+        collideBox(b, p.pos, p.scale.x * 0.5, p.scale.y * 0.5, p.scale.z * 0.5, 0, 0, 0);
+      }
+      collideBox(b, g_PlayerPos, 0.5, 0.5, 0.5, pvx, pvy, pvz);
+      collideArena(b);
+    }
+  }
+
+  function resolvePlatformCollisions() {
+    const half = 0.5;
+    for (let i = 0; i < TOTAL_STEPS; i++) {
+      const pl = g_Platforms[i];
+      const hx = pl.scale.x * 0.5, hy = pl.scale.y * 0.5, hz = pl.scale.z * 0.5;
+      const ox = half + hx - Math.abs(g_PlayerPos.x - pl.pos.x);
+      const oy = half + hy - Math.abs(g_PlayerPos.y - pl.pos.y);
+      const oz = half + hz - Math.abs(g_PlayerPos.z - pl.pos.z);
+      if (ox <= 0.0 || oy <= 0.0 || oz <= 0.0) continue;
+
+      if (oy < ox && oy < oz) {
+        if (g_PlayerPos.y > pl.pos.y && g_PlayerVelY <= 0.0) {
+          g_PlayerPos.y = pl.pos.y + hy + half;
+          g_PlayerVelY = 0.0;
+          g_IsGrounded = true;
+        } else if (g_PlayerPos.y < pl.pos.y && g_PlayerVelY > 0.0) {
+          g_PlayerPos.y = pl.pos.y - hy - half;
+          g_PlayerVelY = 0.0;
+        }
+      } else if (ox < oz) {
+        g_PlayerPos.x += g_PlayerPos.x > pl.pos.x ? ox : -ox;
+      } else {
+        g_PlayerPos.z += g_PlayerPos.z > pl.pos.z ? oz : -oz;
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Input Handling
+  // ---------------------------------------------------------------------------
+  const g_KeysDown = new Set();
+  const g_KeysPressed = new Set();
+
+  window.addEventListener('keydown', (e) => {
+    const code = e.code;
+    if (code === 'Space' || code === 'ArrowUp' || code === 'ArrowDown' ||
+        code === 'ArrowLeft' || code === 'ArrowRight') {
+      e.preventDefault();
+    }
+    if (!g_KeysDown.has(code)) g_KeysPressed.add(code);
+    g_KeysDown.add(code);
+  });
+
+  window.addEventListener('keyup', (e) => {
+    g_KeysDown.delete(e.code);
+  });
+
+  window.addEventListener('blur', () => {
+    g_KeysDown.clear();
+    g_DragLeft = false;
+    g_DragRight = false;
+  });
+
+  canvas.addEventListener('mousedown', (e) => {
+    if (e.button === 0) g_DragLeft = true;
+    if (e.button === 2) g_DragRight = true;
+    g_LastMouseX = e.clientX;
+    g_LastMouseY = e.clientY;
+  });
+
+  window.addEventListener('mouseup', (e) => {
+    if (e.button === 0) g_DragLeft = false;
+    if (e.button === 2) g_DragRight = false;
+  });
+
+  window.addEventListener('mousemove', (e) => {
+    if (!g_DragLeft && !g_DragRight) return;
+    const dx = e.clientX - g_LastMouseX;
+    const dy = e.clientY - g_LastMouseY;
+    g_CamYaw += dx * MOUSE_SENSITIVITY;
+    g_CamPitch = clamp(g_CamPitch + dy * MOUSE_SENSITIVITY, 0.05, 1.4);
+    if (g_DragRight) g_PlayerYaw = g_CamYaw;
+    g_LastMouseX = e.clientX;
+    g_LastMouseY = e.clientY;
+  });
+
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    // Match Windows wheel delta scale (~120 per notch -> 120 * 0.005 = 0.6)
+    const notch = -Math.sign(e.deltaY) * 120;
+    g_CamDistance = clamp(g_CamDistance - notch * 0.005, 2.0, 30.0);
+  }, { passive: false });
+
+  function update(dt) {
+    let changed = false;
+    if (g_KeysPressed.has('KeyT')) { g_CapFPS = !g_CapFPS; changed = true; }
+    if (g_KeysPressed.has('KeyF')) { spawnBouncers(); changed = true; }
+    if (g_KeysPressed.has('KeyC')) { g_BouncerCount = 0; changed = true; }
+    if (g_KeysPressed.has('KeyV')) {
+      g_BouncerShadows = !g_BouncerShadows;
+      if (g_BouncerShadows) g_Collisions = !g_Collisions;
+      changed = true;
+    }
+    if (g_KeysPressed.has('KeyR')) {
+      g_PlayerPos.x = SPAWN.x;
+      g_PlayerPos.y = SPAWN.y;
+      g_PlayerPos.z = SPAWN.z;
+      g_PlayerVelY = 0.0;
+      if (g_CoinsTaken === COIN_COUNT) initCoins();
+    }
+    g_KeysPressed.clear();
+
+    if (g_KeysDown.has('KeyQ')) { g_CamYaw -= TURN_SPEED * dt; g_PlayerYaw = g_CamYaw; }
+    if (g_KeysDown.has('KeyE')) { g_CamYaw += TURN_SPEED * dt; g_PlayerYaw = g_CamYaw; }
+
+    let mx = (g_KeysDown.has('KeyD') ? 1.0 : 0.0) - (g_KeysDown.has('KeyA') ? 1.0 : 0.0);
+    let my = (g_KeysDown.has('KeyW') ? 1.0 : 0.0) - (g_KeysDown.has('KeyS') ? 1.0 : 0.0);
+    const len = Math.sqrt(mx * mx + my * my);
+    if (len > 1.0) { mx /= len; my /= len; }
+    const s = Math.sin(g_PlayerYaw);
+    const c = Math.cos(g_PlayerYaw);
+    g_PlayerPos.x = clamp(g_PlayerPos.x + (-s * my + c * mx) * MOVE_SPEED * dt, -15.5, 15.5);
+    g_PlayerPos.z = clamp(g_PlayerPos.z + ( c * my + s * mx) * MOVE_SPEED * dt, -15.5, 15.5);
+
+    const wasGrounded = g_IsGrounded;
+    if (g_KeysDown.has('Space') && g_IsGrounded) {
+      g_PlayerVelY = JUMP_FORCE;
+      g_IsGrounded = false;
+      g_PlayerSquash.v += 3.0;
+    }
+    g_PlayerVelY += GRAVITY * dt;
+    g_PlayerPos.y += g_PlayerVelY * dt;
+    const fallSpeed = -g_PlayerVelY;
+
+    g_IsGrounded = false;
+    if (g_PlayerPos.y <= 0.5) {
+      g_PlayerPos.y = 0.5;
+      g_PlayerVelY = 0.0;
+      g_IsGrounded = true;
+    }
+    resolvePlatformCollisions();
+
+    if (!wasGrounded && g_IsGrounded && fallSpeed > 2.0) g_PlayerSquash.v -= fallSpeed * 0.7;
+    updateSquash(g_PlayerSquash, g_IsGrounded ? 0.0 : g_PlayerVelY, dt);
+
+    g_CoinSpin += 3.0 * dt;
+    for (let i = 0; i < COIN_COUNT; i++) {
+      const coin = g_Coins[i];
+      if (!coin.taken &&
+          Math.abs(g_PlayerPos.x - coin.pos.x) < 0.7 &&
+          Math.abs(g_PlayerPos.y - coin.pos.y) < 0.8 &&
+          Math.abs(g_PlayerPos.z - coin.pos.z) < 0.7) {
+        coin.taken = true;
+        g_CoinsTaken++;
+      }
+    }
+
+    const pStart = performance.now();
+    updateBouncers(dt);
+    g_PhysicsSum += performance.now() - pStart;
+
+    g_LightAngle += 0.8 * dt;
+    g_LightPos.x = 4.0 * Math.cos(g_LightAngle);
+    g_LightPos.y = 13.0 + 0.5 * Math.sin(g_LightAngle * 0.7);
+    g_LightPos.z = 4.0 * Math.sin(g_LightAngle);
+    return changed;
+  }
+
+  function drawHUD(fps, baseFps, workMs, physicsMs) {
+    drawText(10, 10, `FPS: ${fps} ${g_CapFPS ? '[CAP]' : '[UNCAPPED]'}`, COLOR_BLACK);
+    drawText(10, 30, `COINS: ${g_CoinsTaken}/${COIN_COUNT}${g_CoinsTaken === COIN_COUNT ? ' ALL COINS!' : ''}`, COLOR_BLACK);
+    drawText(10, 50, `CUBES: ${g_BouncerCount}  MS: ${workMs.toFixed(1)}  PHYS: ${physicsMs.toFixed(1)}`, COLOR_BLACK);
+    if (g_BouncerCount > 0 && baseFps > 0) {
+      const diff = fps - baseFps;
+      drawText(10, 70, `FPS CHANGE: ${diff >= 0 ? '+' : ''}${diff}`, COLOR_BLACK);
+    }
+    drawText(10, 90, `SHADOWS: ${g_BouncerShadows ? 'ON' : 'OFF'}  COLLIDE: ${g_Collisions ? 'ON' : 'OFF'}`, COLOR_BLACK);
+    drawText(10, SCREEN_HEIGHT - 24, 'F: +50 CUBES  C: CLEAR  V: MODE', COLOR_BLACK);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Main Loop
+  // ---------------------------------------------------------------------------
+  initFont();
+  initStaircase();
+  initCoins();
+
+  let last = performance.now();
+  let fpsStart = last;
+  let workSum = 0.0;
+  let frames = 0;
+  let fps = 0;
+  const baseFps = [0, 0];
+  let workMs = 0.0;
+  let physicsMs = 0.0;
+  let mixed = true;
+  let accumulator = 0.0;
+
+  function frame(now) {
+    requestAnimationFrame(frame);
+
+    const elapsed = (now - last) * 0.001;
+    if (g_CapFPS) {
+      accumulator += elapsed;
+      if (accumulator < 1.0 / 60.0 - 0.002) {
+        last = now;
+        return;
+      }
+      accumulator = 0.0;
+    }
+
+    const frameStart = performance.now();
+    const dt = Math.min(elapsed > 0 ? elapsed : 1 / 60, 0.05);
+    last = now;
+
+    if (frameStart - fpsStart >= 500.0) {
+      const spanSec = (frameStart - fpsStart) * 0.001;
+      fps = Math.round(frames / spanSec);
+      workMs = frames ? workSum / frames : 0.0;
+      const capIdx = g_CapFPS ? 1 : 0;
+      if (!mixed && g_BouncerCount === 0) baseFps[capIdx] = fps;
+      mixed = false;
+      physicsMs = frames ? g_PhysicsSum / frames : 0.0;
+      g_PhysicsSum = 0.0;
+      workSum = 0.0;
+      frames = 0;
+      fpsStart = frameStart;
+    }
+
+    if (update(dt)) mixed = true;
+    renderScene();
+    drawHUD(fps, baseFps[g_CapFPS ? 1 : 0], workMs, physicsMs);
+    ctx.putImageData(imageData, 0, 0);
+
+    workSum += performance.now() - frameStart;
+    frames++;
+  }
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
