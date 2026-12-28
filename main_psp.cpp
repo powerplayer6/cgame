@@ -1,8 +1,8 @@
 // Spiral Staircase Platformer - PSP port (sceGu / sceGum)
 //
 // Controls
-//   Analog nub      move / strafe
-//   L / R           turn camera and player
+//   Analog nub      move / strafe (the cube snaps to face the camera direction)
+//   L / R           orbit the camera around the cube
 //   D-pad up/down   camera pitch
 //   D-pad left/right zoom in / out
 //   Cross           jump
@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <math.h>
 #include <string.h>
+#include <malloc.h>
 #include <algorithm>
 #include <initializer_list>
 
@@ -46,6 +47,46 @@ struct Vertex { uint32_t color; float x, y, z; };
 #define VERTEX_2D (GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D)
 
 static unsigned int __attribute__((aligned(16))) g_List[262144]; // 1 MB
+
+static const uint32_t PLAYER_PINK = RGB8(0xE7, 0x72, 0xA6);
+
+// -----------------------------------------------------------------------------
+// Textures (.tex files made by png2tex.py)
+// -----------------------------------------------------------------------------
+struct TexVertex { float u, v; uint32_t color; float x, y, z; }; // the GU needs this order
+#define VERTEX_TEX (GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D)
+
+struct Texture { int w, h; void* pixels; };
+static Texture g_FaceTexture = { 0, 0, NULL };
+
+// name is relative to the folder containing the EBOOT (taken from argv[0])
+static bool LoadTexture(const char* program, const char* name, Texture& tex) {
+    char path[512];
+    const char* slash = program ? strrchr(program, '/') : NULL;
+    if (slash) snprintf(path, sizeof(path), "%.*s/%s", (int)(slash - program), program, name);
+    else snprintf(path, sizeof(path), "%s", name);
+
+    FILE* f = fopen(path, "rb");
+    if (!f) return false;
+
+    uint8_t header[16];
+    bool ok = fread(header, 1, sizeof(header), f) == sizeof(header) && memcmp(header, "TEX1", 4) == 0;
+    int w = ok ? header[4] | (header[5] << 8) : 0;
+    int h = ok ? header[6] | (header[7] << 8) : 0;
+    int format = ok ? header[8] | (header[9] << 8) : -1;
+    // power-of-two sides, 8..512; the pixels are already in GU_PSM_5650 order
+    ok = ok && format == 0 && w >= 8 && h >= 8 && w <= 512 && h <= 512 &&
+         (w & (w - 1)) == 0 && (h & (h - 1)) == 0;
+
+    void* pixels = ok ? memalign(16, w * h * 2) : NULL;
+    ok = pixels && fread(pixels, 2, w * h, f) == (size_t)(w * h);
+    fclose(f);
+
+    if (!ok) { free(pixels); return false; }
+    sceKernelDcacheWritebackAll(); // make sure the GPU sees the data
+    tex.w = w; tex.h = h; tex.pixels = pixels;
+    return true;
+}
 
 // -----------------------------------------------------------------------------
 // Geometry
@@ -369,6 +410,7 @@ static void InitFont() {
     SetChar('H', { 0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 });
     SetChar('W', { 0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0A });
     SetChar('Y', { 0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04 });
+    SetChar('X', { 0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11 });
     SetChar('!', { 0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04 });
 }
 
@@ -496,7 +538,9 @@ static uint32_t Shade(uint32_t color, float intensity) {
 }
 
 // color == 0 uses the per-face colors. lit == false draws flat color.
-static void DrawCube(float3 pos, float yaw, float3 scale, uint32_t color, bool lit) {
+// hasFace puts the face texture on the front side.
+static void DrawCube(float3 pos, float yaw, float3 scale, uint32_t color, bool lit,
+                     bool hasFace = false) {
     float s = sinf(yaw), c = cosf(yaw);
     float3 w[8];
     for (int i = 0; i < 8; ++i) w[i] = ToWorld(g_CubeVertices[i], pos, s, c, scale);
@@ -506,6 +550,8 @@ static void DrawCube(float3 pos, float yaw, float3 scale, uint32_t color, bool l
     for (int i = 0; i < 6; ++i) {
         const Face& f = g_CubeFaces[i];
         uint32_t col = color ? color : f.color;
+        const bool textured = hasFace && i == 1 && g_FaceTexture.pixels; // 1 = front (+Z)
+        if (textured) col = RGB8(255, 255, 255); // don't tint the picture pink
 
         if (lit) {
             float3 nrm = { f.normal.x * c - f.normal.z * s, f.normal.y,
@@ -519,6 +565,25 @@ static void DrawCube(float3 pos, float yaw, float3 scale, uint32_t color, bool l
         }
 
         static const int order[6] = { 0, 1, 2, 0, 2, 3 };
+        if (textured) {
+            // texture corners matching the front face's vertex order
+            static const float uv[4][2] = { {0, 1}, {1, 1}, {1, 0}, {0, 0} };
+            TexVertex* t = (TexVertex*)sceGuGetMemory(6 * sizeof(TexVertex));
+            for (int k = 0; k < 6; ++k) {
+                const float3& p = w[f.v[order[k]]];
+                t[k] = { uv[order[k]][0], uv[order[k]][1], col, p.x, p.y, p.z };
+            }
+            sceGuEnable(GU_TEXTURE_2D);
+            sceGuTexMode(GU_PSM_5650, 0, 0, 0); // not swizzled
+            sceGuTexImage(0, g_FaceTexture.w, g_FaceTexture.h, g_FaceTexture.w, g_FaceTexture.pixels);
+            sceGuTexFunc(GU_TFX_MODULATE, GU_TCC_RGB); // texture x lighting
+            sceGuTexFilter(GU_NEAREST, GU_NEAREST);
+            sceGuTexScale(1.0f, 1.0f);
+            sceGuTexOffset(0.0f, 0.0f);
+            sceGumDrawArray(GU_TRIANGLES, VERTEX_TEX, 6, 0, t);
+            sceGuDisable(GU_TEXTURE_2D);
+            continue;
+        }
         for (int k = 0; k < 6; ++k) {
             const float3& p = w[f.v[order[k]]];
             v[n++] = { col, p.x, p.y, p.z };
@@ -701,7 +766,7 @@ static void RenderFrame(int fps, int baseFps, float workMs, float physicsMs) {
 
     // 3. Solid objects
     sceGuEnable(GU_DEPTH_TEST);
-    DrawCube(bodyPos, g_PlayerYaw, body, 0, true);
+    DrawCube(bodyPos, g_PlayerYaw, body, PLAYER_PINK, true, true);
     for (int i = 0; i < TOTAL_STEPS; ++i)
         DrawCube(g_Platforms[i].pos, 0.0f, g_Platforms[i].scale, g_Platforms[i].color, true);
     const float3 lightSize = { 0.25f, 0.25f, 0.25f };
@@ -736,6 +801,7 @@ static void RenderFrame(int fps, int baseFps, float workMs, float physicsMs) {
     snprintf(text, sizeof(text), "SHADOWS: %s  COLLIDE: %s", g_BouncerShadows ? "ON" : "OFF",
              g_Collisions ? "ON" : "OFF");
     DrawText(8, 80, text, black);
+    if (!g_FaceTexture.pixels) DrawText(8, 98, "NO FACE.TEX", black);
     DrawText(8, SCREEN_HEIGHT - 22, "TRI: +50  SQUARE: CLEAR  O: MODE", black);
 
     sceGuFinish();
@@ -810,13 +876,15 @@ static void Update(const SceCtrlData& pad, unsigned int pressed, float dt) {
     if (pad.Buttons & PSP_CTRL_RIGHT) g_CamDistance += ZOOM_SPEED * dt;
     g_CamPitch = Clamp(g_CamPitch, 0.05f, 1.4f);
     g_CamDistance = Clamp(g_CamDistance, 2.0f, 20.0f);
-    g_PlayerYaw = g_CamYaw;
 
     // Movement
     float mx = Axis(pad.Lx);
     float my = -Axis(pad.Ly); // up is positive
     float len = sqrtf(mx * mx + my * my);
     if (len > 1.0f) { mx /= len; my /= len; }
+
+    // L/R only orbit the camera; moving turns the cube to face where the camera looks
+    if (len > 0.0f) g_PlayerYaw = g_CamYaw;
 
     float s = sinf(g_PlayerYaw), c = cosf(g_PlayerYaw);
     g_PlayerPos.x += (-s * my + c * mx) * MOVE_SPEED * dt;
@@ -866,7 +934,7 @@ static void Update(const SceCtrlData& pad, unsigned int pressed, float dt) {
     g_LightPos.y = 13.0f + 0.5f * sinf(g_LightAngle * 0.7f);
 }
 
-int main() {
+int main(int argc, char* argv[]) {
     SetupCallbacks();
     scePowerSetClockFrequency(333, 333, 166); // full speed
 
@@ -878,6 +946,7 @@ int main() {
     InitCoins();
     InitGround();
     InitGraphics();
+    LoadTexture(argc > 0 ? argv[0] : NULL, "assets/textures/face.tex", g_FaceTexture);
 
     SceInt64 last = sceKernelGetSystemTimeWide();
     SceInt64 fpsStart = last;
