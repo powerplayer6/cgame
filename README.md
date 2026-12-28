@@ -10,3 +10,5 @@ additional controls are listed on the bottom of the screen and you can press `T`
 <img width="962" height="596" alt="image" src="https://github.com/user-attachments/assets/527b0b8c-9650-4722-afd3-26c00c58a9b4" />
 
 also available is a PSP port, runnable on either PPSSPP emulator or CFW modded PSP consoles - move with the analog stick, control camera with DPAD and shoulder buttons, and summon cubes with the face buttons
+
+PLAY ON THE WEB: [HERE!](https://powerplayer6.github.io/cgame/spiral_staircase_platformer.html) (low priority, may not be up to date feature-wise)
