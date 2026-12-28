@@ -48,6 +48,50 @@ static const uint32_t SKY_TOP = RGB8(0x3A, 0x7B, 0xD5);
 
 struct float3 { float x, y, z; };
 
+static const uint32_t PLAYER_PINK = RGB8(0xE7, 0x72, 0xA6);
+
+// -----------------------------------------------------------------------------
+// Textures (.tex files made by png2tex.py)
+// -----------------------------------------------------------------------------
+struct Texture { int w, h; uint32_t* pixels; };
+static Texture g_FaceTexture = { 0, 0, nullptr };
+
+// name is relative to the folder containing the .exe, not the current directory
+static bool LoadTexture(const char* name, Texture& tex) {
+    char path[MAX_PATH * 2];
+    DWORD len = GetModuleFileNameA(NULL, path, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return false;
+    char* slash = strrchr(path, '\\');
+    if (!slash) return false;
+    snprintf(slash + 1, sizeof(path) - (slash + 1 - path), "%s", name);
+
+    FILE* f = fopen(path, "rb");
+    if (!f) return false;
+
+    uint8_t header[16];
+    bool ok = fread(header, 1, sizeof(header), f) == sizeof(header) && memcmp(header, "TEX1", 4) == 0;
+    int w = ok ? header[4] | (header[5] << 8) : 0;
+    int h = ok ? header[6] | (header[7] << 8) : 0;
+    int format = ok ? header[8] | (header[9] << 8) : -1;
+    ok = ok && format == 0 && w > 0 && h > 0 && w <= 512 && h <= 512 &&
+         (w & (w - 1)) == 0 && (h & (h - 1)) == 0;
+
+    uint32_t* pixels = ok ? (uint32_t*)malloc(w * h * sizeof(uint32_t)) : nullptr;
+    ok = pixels != nullptr;
+    for (int i = 0; ok && i < w * h; ++i) {
+        uint8_t raw[2];
+        if (fread(raw, 1, 2, f) != 2) { ok = false; break; }
+        int c = raw[0] | (raw[1] << 8);
+        int r = c & 31, g = (c >> 5) & 63, b = (c >> 11) & 31; // red is in the low bits
+        pixels[i] = RGB8((r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2));
+    }
+    fclose(f);
+
+    if (!ok) { free(pixels); return false; }
+    tex = { w, h, pixels };
+    return true;
+}
+
 static uint32_t g_Pixels[SCREEN_WIDTH * SCREEN_HEIGHT];
 static float    g_Depth[SCREEN_WIDTH * SCREEN_HEIGHT];   // 1/z, larger = closer
 static uint8_t  g_Stencil[SCREEN_WIDTH * SCREEN_HEIGHT]; // 0 none, 1 ground, 2 shadowed
@@ -213,8 +257,8 @@ static inline uint32_t Mix(uint32_t a, uint32_t b, uint32_t t) {
     return 0xFF000000u | rb | g;
 }
 
-enum FillMode { FILL_SOLID, FILL_GROUND, FILL_SHADOW };
-struct Point2 { float x, y, iz; };
+enum FillMode { FILL_SOLID, FILL_GROUND, FILL_SHADOW, FILL_TEXTURED };
+struct Point2 { float x, y, iz, uz, vz; }; // uz, vz = u/z, v/z
 
 template <FillMode MODE>
 static void FillTriangle(Point2 a, Point2 b, Point2 c, uint32_t color) {
@@ -255,8 +299,22 @@ static void FillTriangle(Point2 a, Point2 b, Point2 c, uint32_t color) {
             float iz = (w0 * a.iz + w1 * b.iz + w2 * c.iz) * invArea;
             if (iz <= g_Depth[i]) continue;
             g_Depth[i] = iz;
+
+            uint32_t src = color;
+            if (MODE == FILL_TEXTURED) {
+                // perspective-correct, nearest-pixel sampling
+                float u = (w0 * a.uz + w1 * b.uz + w2 * c.uz) * invArea / iz;
+                float v = (w0 * a.vz + w1 * b.vz + w2 * c.vz) * invArea / iz;
+                int tx = (int)Clamp(u * g_FaceTexture.w, 0.0f, (float)(g_FaceTexture.w - 1));
+                int ty = (int)Clamp(v * g_FaceTexture.h, 0.0f, (float)(g_FaceTexture.h - 1));
+                uint32_t texel = g_FaceTexture.pixels[ty * g_FaceTexture.w + tx];
+                uint32_t light = (color & 0xFF) + 1; // color is a gray light level here
+                src = 0xFF000000u | ((((texel & 0xFF00FF) * light) >> 8) & 0xFF00FF)
+                                  | ((((texel & 0x00FF00) * light) >> 8) & 0x00FF00);
+            }
+
             float fog = (1.0f / iz - g_FogStart) * fogScale;
-            g_Pixels[i] = fog <= 0.0f ? color : Mix(color, HAZE, fog >= 256.0f ? 256 : (uint32_t)fog);
+            g_Pixels[i] = fog <= 0.0f ? src : Mix(src, HAZE, fog >= 256.0f ? 256 : (uint32_t)fog);
             if (MODE == FILL_GROUND) g_Stencil[i] = 1;
         }
     }
@@ -264,22 +322,26 @@ static void FillTriangle(Point2 a, Point2 b, Point2 c, uint32_t color) {
 
 // Clips a convex polygon (camera space, up to 8 corners) to the near plane and fills it.
 template <FillMode MODE>
-static void DrawPolygon(const float3* in, int n, uint32_t color) {
+static void DrawPolygon(const float3* in, int n, uint32_t color, const float (*uv)[2] = nullptr) {
     Point2 p[12];
     int count = 0;
     for (int i = 0; i < n; ++i) {
         const float3& cur = in[i];
         const float3& prev = in[(i + n - 1) % n];
+        const int j = (i + n - 1) % n;
+        const float cu = uv ? uv[i][0] : 0.0f, cv = uv ? uv[i][1] : 0.0f;
+        const float pu = uv ? uv[j][0] : 0.0f, pv = uv ? uv[j][1] : 0.0f;
         bool curIn = cur.z >= NEAR_Z, prevIn = prev.z >= NEAR_Z;
-        auto project = [&](float x, float y, float z) {
+        auto project = [&](float x, float y, float z, float u, float v) {
             float iz = 1.0f / z;
-            p[count++] = { x * FOCAL * iz + SCREEN_CX, -y * FOCAL * iz + SCREEN_CY, iz };
+            p[count++] = { x * FOCAL * iz + SCREEN_CX, -y * FOCAL * iz + SCREEN_CY, iz, u * iz, v * iz };
         };
         if (curIn != prevIn) {
             float t = (NEAR_Z - prev.z) / (cur.z - prev.z);
-            project(prev.x + t * (cur.x - prev.x), prev.y + t * (cur.y - prev.y), NEAR_Z);
+            project(prev.x + t * (cur.x - prev.x), prev.y + t * (cur.y - prev.y), NEAR_Z,
+                    pu + t * (cu - pu), pv + t * (cv - pv));
         }
-        if (curIn) project(cur.x, cur.y, cur.z);
+        if (curIn) project(cur.x, cur.y, cur.z, cu, cv);
     }
     for (int i = 1; i + 1 < count; ++i) FillTriangle<MODE>(p[0], p[i], p[i + 1], color);
 }
@@ -319,7 +381,9 @@ static uint32_t Shade(uint32_t color, float k) {
 }
 
 // color == 0 uses the per-face colors. lit == false draws flat color.
-static void DrawCube(float3 pos, float yaw, float3 scale, uint32_t color, bool lit) {
+// hasFace puts the face texture on the front side.
+static void DrawCube(float3 pos, float yaw, float3 scale, uint32_t color, bool lit,
+                     bool hasFace = false) {
     float s = sinf(yaw), c = cosf(yaw);
     float3 cam[8];
     for (int i = 0; i < 8; ++i) cam[i] = ToCamera(ToWorld(g_CubeVertices[i], pos, s, c, scale));
@@ -334,6 +398,8 @@ static void DrawCube(float3 pos, float yaw, float3 scale, uint32_t color, bool l
             n.z * (g_Camera.pos.z - center.z) <= 0.0f) continue;
 
         uint32_t col = color ? color : f.color;
+        const bool textured = hasFace && i == 1 && g_FaceTexture.pixels; // 1 = front (+Z)
+        if (textured) col = RGB8(255, 255, 255); // don't tint the picture pink
         if (lit) {
             float3 d = { g_LightPos.x - center.x, g_LightPos.y - center.y, g_LightPos.z - center.z };
             float len = sqrtf(d.x * d.x + d.y * d.y + d.z * d.z);
@@ -341,7 +407,13 @@ static void DrawCube(float3 pos, float yaw, float3 scale, uint32_t color, bool l
             col = Shade(col, Clamp(dot, 0.35f, 1.0f));
         }
         float3 q[4] = { cam[f.v[0]], cam[f.v[1]], cam[f.v[2]], cam[f.v[3]] };
-        DrawPolygon<FILL_SOLID>(q, 4, col);
+        if (textured) {
+            // texture corners matching the front face's vertex order
+            static const float uv[4][2] = { {0, 1}, {1, 1}, {1, 0}, {0, 0} };
+            DrawPolygon<FILL_TEXTURED>(q, 4, col, uv);
+        } else {
+            DrawPolygon<FILL_SOLID>(q, 4, col);
+        }
     }
 }
 
@@ -411,7 +483,7 @@ static void RenderScene() {
         }
     }
 
-    DrawCube(bodyPos, g_PlayerYaw, body, 0, true);
+    DrawCube(bodyPos, g_PlayerYaw, body, PLAYER_PINK, true, true);
     for (const Platform& p : g_Platforms) DrawCube(p.pos, 0.0f, p.scale, p.color, true);
     DrawCube(g_LightPos, 0.0f, { 0.25f, 0.25f, 0.25f }, RGB8(255, 255, 0), false);
 
@@ -782,6 +854,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     InitFont();
     InitStaircase();
     InitCoins();
+    if (!LoadTexture("assets\\textures\\face.tex", g_FaceTexture)) {
+        MessageBoxA(NULL, "Could not load assets\\textures\\face.tex next to the .exe.\n"
+                          "The game will run without the face.", "Texture missing", MB_ICONWARNING);
+    }
 
     WNDCLASSA wc = {};
     wc.lpfnWndProc = WindowProc;
