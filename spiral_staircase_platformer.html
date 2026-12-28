@@ -119,12 +119,93 @@
     font-size: 12px;
     color: #7ee787;
   }
+  .touch-overlay {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    display: none;
+    justify-content: space-between;
+    align-items: flex-end;
+    padding: 18px;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .touch-overlay.active {
+    display: flex;
+  }
+  .dpad {
+    pointer-events: auto;
+    display: grid;
+    grid-template-columns: repeat(3, 52px);
+    grid-template-rows: repeat(3, 52px);
+    gap: 6px;
+    touch-action: none;
+  }
+  .touch-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    background: rgba(20, 23, 29, 0.58);
+    color: rgba(255, 255, 255, 0.92);
+    font-weight: 700;
+    font-size: 15px;
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    cursor: pointer;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+    transition: background 0.08s, transform 0.08s;
+  }
+  .touch-btn.pressed {
+    background: rgba(58, 123, 213, 0.78);
+    border-color: rgba(255, 255, 255, 0.65);
+    transform: scale(0.95);
+  }
+  .dpad-up { grid-column: 2; grid-row: 1; }
+  .dpad-left { grid-column: 1; grid-row: 2; }
+  .dpad-down { grid-column: 2; grid-row: 3; }
+  .dpad-right { grid-column: 3; grid-row: 2; }
+  .jump-btn {
+    pointer-events: auto;
+    width: 88px;
+    height: 88px;
+    border-radius: 50%;
+    font-size: 14px;
+    letter-spacing: 0.04em;
+    background: rgba(231, 114, 166, 0.68);
+    border-color: rgba(255, 255, 255, 0.45);
+  }
+  .jump-btn.pressed {
+    background: rgba(231, 114, 166, 0.95);
+  }
+  .btn.active {
+    background: #238636;
+    border-color: #2ea043;
+    color: #fff;
+  }
+  canvas {
+    touch-action: none;
+  }
 </style>
 </head>
 <body>
 
 <div class="frame">
   <canvas id="game" width="800" height="600"></canvas>
+  <div class="touch-overlay" id="touchOverlay" aria-hidden="true">
+    <div class="dpad" id="dpad">
+      <button type="button" class="touch-btn dpad-up" data-key="KeyW">W</button>
+      <button type="button" class="touch-btn dpad-left" data-key="KeyA">A</button>
+      <button type="button" class="touch-btn dpad-down" data-key="KeyS">S</button>
+      <button type="button" class="touch-btn dpad-right" data-key="KeyD">D</button>
+    </div>
+    <button type="button" class="touch-btn jump-btn" id="jumpBtn" data-key="Space">JUMP</button>
+  </div>
 </div>
 
 <div class="toolbar">
@@ -134,6 +215,7 @@
       <input id="texInput" type="file" accept=".tex,image/*">
     </label>
     <button class="btn" id="resetTexBtn" type="button">Reset Default Face</button>
+    <button class="btn" id="touchToggleBtn" type="button">Touch Controls: OFF</button>
     <span class="status" id="texStatus"></span>
   </div>
   <div>800&times;600 Software Rasterizer</div>
@@ -388,7 +470,7 @@
   let g_CamPitch = 0.35;
   let g_CamDistance = 8.0;
 
-  let g_CapFPS = true;
+  let g_CapFPS = false;
   let g_DragLeft = false;
   let g_DragRight = false;
   let g_LastMouseX = 0;
@@ -1127,6 +1209,128 @@
     g_CamDistance = clamp(g_CamDistance - notch * 0.005, 2.0, 30.0);
   }, { passive: false });
 
+  // Touch-drag directly on the canvas acts like right-click drag (orbits camera & turns player)
+  let g_ActiveTouchId = null;
+  let g_LastTouchX = 0;
+  let g_LastTouchY = 0;
+
+  canvas.addEventListener('touchstart', (e) => {
+    e.preventDefault();
+    if (g_ActiveTouchId === null && e.changedTouches.length > 0) {
+      const t = e.changedTouches[0];
+      g_ActiveTouchId = t.identifier;
+      g_LastTouchX = t.clientX;
+      g_LastTouchY = t.clientY;
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('touchmove', (e) => {
+    e.preventDefault();
+    if (g_ActiveTouchId === null) return;
+    for (let i = 0; i < e.changedTouches.length; i++) {
+      const t = e.changedTouches[i];
+      if (t.identifier === g_ActiveTouchId) {
+        const dx = t.clientX - g_LastTouchX;
+        const dy = t.clientY - g_LastTouchY;
+        g_CamYaw += dx * MOUSE_SENSITIVITY;
+        g_CamPitch = clamp(g_CamPitch + dy * MOUSE_SENSITIVITY, 0.05, 1.4);
+        g_PlayerYaw = g_CamYaw;
+        g_LastTouchX = t.clientX;
+        g_LastTouchY = t.clientY;
+        break;
+      }
+    }
+  }, { passive: false });
+
+  const endCanvasTouch = (e) => {
+    for (let i = 0; i < e.changedTouches.length; i++) {
+      if (e.changedTouches[i].identifier === g_ActiveTouchId) {
+        g_ActiveTouchId = null;
+        break;
+      }
+    }
+  };
+  canvas.addEventListener('touchend', endCanvasTouch, { passive: false });
+  canvas.addEventListener('touchcancel', endCanvasTouch, { passive: false });
+
+  // On-screen touch controls toggle, D-pad (supports sliding & multi-touch), and Jump button
+  const touchOverlay = document.getElementById('touchOverlay');
+  const touchToggleBtn = document.getElementById('touchToggleBtn');
+  const dpad = document.getElementById('dpad');
+  const dpadButtons = Array.from(dpad.querySelectorAll('.touch-btn'));
+  const jumpBtn = document.getElementById('jumpBtn');
+  const g_DpadTouchMap = new Map();
+  let g_TouchEnabled = false;
+
+  function syncDpadKeys() {
+    const activeKeys = new Set(g_DpadTouchMap.values());
+    for (const btn of dpadButtons) {
+      const key = btn.dataset.key;
+      if (activeKeys.has(key)) {
+        g_KeysDown.add(key);
+        btn.classList.add('pressed');
+      } else {
+        g_KeysDown.delete(key);
+        btn.classList.remove('pressed');
+      }
+    }
+  }
+
+  function clearTouchControls() {
+    g_DpadTouchMap.clear();
+    syncDpadKeys();
+    g_KeysDown.delete('Space');
+    jumpBtn.classList.remove('pressed');
+  }
+
+  touchToggleBtn.addEventListener('click', () => {
+    g_TouchEnabled = !g_TouchEnabled;
+    touchOverlay.classList.toggle('active', g_TouchEnabled);
+    touchToggleBtn.classList.toggle('active', g_TouchEnabled);
+    touchToggleBtn.textContent = g_TouchEnabled ? 'Touch Controls: ON' : 'Touch Controls: OFF';
+    touchOverlay.setAttribute('aria-hidden', String(!g_TouchEnabled));
+    if (!g_TouchEnabled) clearTouchControls();
+  });
+
+  function updateDpadTouches(e) {
+    e.preventDefault();
+    const activeIds = new Set();
+    for (let i = 0; i < e.touches.length; i++) {
+      const t = e.touches[i];
+      const el = document.elementFromPoint(t.clientX, t.clientY);
+      const btn = el && el.closest ? el.closest('#dpad .touch-btn') : null;
+      if (btn) {
+        g_DpadTouchMap.set(t.identifier, btn.dataset.key);
+        activeIds.add(t.identifier);
+      } else if (g_DpadTouchMap.has(t.identifier)) {
+        g_DpadTouchMap.delete(t.identifier);
+      }
+    }
+    for (const id of Array.from(g_DpadTouchMap.keys())) {
+      if (!activeIds.has(id)) g_DpadTouchMap.delete(id);
+    }
+    syncDpadKeys();
+  }
+
+  dpad.addEventListener('touchstart', updateDpadTouches, { passive: false });
+  dpad.addEventListener('touchmove', updateDpadTouches, { passive: false });
+  dpad.addEventListener('touchend', updateDpadTouches, { passive: false });
+  dpad.addEventListener('touchcancel', updateDpadTouches, { passive: false });
+
+  jumpBtn.addEventListener('touchstart', (e) => {
+    e.preventDefault();
+    g_KeysDown.add('Space');
+    jumpBtn.classList.add('pressed');
+  }, { passive: false });
+
+  const endJumpTouch = (e) => {
+    e.preventDefault();
+    g_KeysDown.delete('Space');
+    jumpBtn.classList.remove('pressed');
+  };
+  jumpBtn.addEventListener('touchend', endJumpTouch, { passive: false });
+  jumpBtn.addEventListener('touchcancel', endJumpTouch, { passive: false });
+
   function update(dt) {
     let changed = false;
     if (g_KeysPressed.has('KeyT')) { g_CapFPS = !g_CapFPS; changed = true; }
@@ -1230,23 +1434,17 @@
   let workMs = 0.0;
   let physicsMs = 0.0;
   let mixed = true;
-  let accumulator = 0.0;
 
   function frame(now) {
     requestAnimationFrame(frame);
 
-    const elapsed = (now - last) * 0.001;
-    if (g_CapFPS) {
-      accumulator += elapsed;
-      if (accumulator < 1.0 / 60.0 - 0.002) {
-        last = now;
-        return;
-      }
-      accumulator = 0.0;
+    const elapsedMs = now - last;
+    if (g_CapFPS && elapsedMs < (1000.0 / 60.0) - 1.0) {
+      return;
     }
 
     const frameStart = performance.now();
-    const dt = Math.min(elapsed > 0 ? elapsed : 1 / 60, 0.05);
+    const dt = Math.min(elapsedMs > 0 ? elapsedMs * 0.001 : 1 / 60, 0.05);
     last = now;
 
     if (frameStart - fpsStart >= 500.0) {
