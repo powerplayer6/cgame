@@ -15,6 +15,7 @@
 //   V                  stress test: cycle cube shadows / collisions on and off
 //   R                  respawn (resets coins once you have them all)
 //   T                  toggle 60 FPS cap
+//   K                  next player skin
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -48,13 +49,22 @@ static const uint32_t SKY_TOP = RGB8(0x3A, 0x7B, 0xD5);
 
 struct float3 { float x, y, z; };
 
-static const uint32_t PLAYER_PINK = RGB8(0xE7, 0x72, 0xA6);
-
 // -----------------------------------------------------------------------------
 // Textures (.tex files made by png2tex.py)
 // -----------------------------------------------------------------------------
 struct Texture { int w, h; uint32_t* pixels; };
-static Texture g_FaceTexture = { 0, 0, nullptr };
+static Texture g_FaceTexture  = { 0, 0, nullptr }; // face.tex
+static Texture g_Face2Texture = { 0, 0, nullptr }; // face2.tex
+
+// Player skins, in the order K cycles through them
+struct Skin { uint32_t color; const Texture* face; const char* file; }; // color 0 = per-face colors
+static const Skin g_Skins[] = {
+    { 0,                       nullptr,         nullptr     }, // default
+    { RGB8(0xE7, 0x72, 0xA6), &g_FaceTexture,  "FACE.TEX"  },
+    { RGB8(0xC6, 0xCD, 0xD0), &g_Face2Texture, "FACE2.TEX" }
+};
+static const int SKIN_COUNT = (int)(sizeof(g_Skins) / sizeof(g_Skins[0]));
+static int g_Skin = 0;
 
 // name is relative to the folder containing the .exe, not the current directory
 static bool LoadTexture(const char* name, Texture& tex) {
@@ -216,6 +226,8 @@ static void InitFont() {
     SetChar('-', { 0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00 });
     SetChar('.', { 0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C });
     SetChar('Y', { 0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04 });
+    SetChar('X', { 0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11 });
+    SetChar('K', { 0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11 });
     SetChar('!', { 0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04 });
 }
 
@@ -256,6 +268,8 @@ static inline uint32_t Mix(uint32_t a, uint32_t b, uint32_t t) {
     uint32_t g  = (((a & 0x00FF00) * (256 - t) + (b & 0x00FF00) * t) >> 8) & 0x00FF00;
     return 0xFF000000u | rb | g;
 }
+
+static const Texture* g_BoundTexture = nullptr;
 
 enum FillMode { FILL_SOLID, FILL_GROUND, FILL_SHADOW, FILL_TEXTURED };
 struct Point2 { float x, y, iz, uz, vz; }; // uz, vz = u/z, v/z
@@ -305,9 +319,9 @@ static void FillTriangle(Point2 a, Point2 b, Point2 c, uint32_t color) {
                 // perspective-correct, nearest-pixel sampling
                 float u = (w0 * a.uz + w1 * b.uz + w2 * c.uz) * invArea / iz;
                 float v = (w0 * a.vz + w1 * b.vz + w2 * c.vz) * invArea / iz;
-                int tx = (int)Clamp(u * g_FaceTexture.w, 0.0f, (float)(g_FaceTexture.w - 1));
-                int ty = (int)Clamp(v * g_FaceTexture.h, 0.0f, (float)(g_FaceTexture.h - 1));
-                uint32_t texel = g_FaceTexture.pixels[ty * g_FaceTexture.w + tx];
+                int tx = (int)Clamp(u * g_BoundTexture->w, 0.0f, (float)(g_BoundTexture->w - 1));
+                int ty = (int)Clamp(v * g_BoundTexture->h, 0.0f, (float)(g_BoundTexture->h - 1));
+                uint32_t texel = g_BoundTexture->pixels[ty * g_BoundTexture->w + tx];
                 uint32_t light = (color & 0xFF) + 1; // color is a gray light level here
                 src = 0xFF000000u | ((((texel & 0xFF00FF) * light) >> 8) & 0xFF00FF)
                                   | ((((texel & 0x00FF00) * light) >> 8) & 0x00FF00);
@@ -381,9 +395,9 @@ static uint32_t Shade(uint32_t color, float k) {
 }
 
 // color == 0 uses the per-face colors. lit == false draws flat color.
-// hasFace puts the face texture on the front side.
+// face, if given and loaded, is drawn on the front side.
 static void DrawCube(float3 pos, float yaw, float3 scale, uint32_t color, bool lit,
-                     bool hasFace = false) {
+                     const Texture* face = nullptr) {
     float s = sinf(yaw), c = cosf(yaw);
     float3 cam[8];
     for (int i = 0; i < 8; ++i) cam[i] = ToCamera(ToWorld(g_CubeVertices[i], pos, s, c, scale));
@@ -398,7 +412,7 @@ static void DrawCube(float3 pos, float yaw, float3 scale, uint32_t color, bool l
             n.z * (g_Camera.pos.z - center.z) <= 0.0f) continue;
 
         uint32_t col = color ? color : f.color;
-        const bool textured = hasFace && i == 1 && g_FaceTexture.pixels; // 1 = front (+Z)
+        const bool textured = face && face->pixels && i == 1; // 1 = front (+Z)
         if (textured) col = RGB8(255, 255, 255); // don't tint the picture pink
         if (lit) {
             float3 d = { g_LightPos.x - center.x, g_LightPos.y - center.y, g_LightPos.z - center.z };
@@ -410,6 +424,7 @@ static void DrawCube(float3 pos, float yaw, float3 scale, uint32_t color, bool l
         if (textured) {
             // texture corners matching the front face's vertex order
             static const float uv[4][2] = { {0, 1}, {1, 1}, {1, 0}, {0, 0} };
+            g_BoundTexture = face;
             DrawPolygon<FILL_TEXTURED>(q, 4, col, uv);
         } else {
             DrawPolygon<FILL_SOLID>(q, 4, col);
@@ -483,7 +498,7 @@ static void RenderScene() {
         }
     }
 
-    DrawCube(bodyPos, g_PlayerYaw, body, PLAYER_PINK, true, true);
+    DrawCube(bodyPos, g_PlayerYaw, body, g_Skins[g_Skin].color, true, g_Skins[g_Skin].face);
     for (const Platform& p : g_Platforms) DrawCube(p.pos, 0.0f, p.scale, p.color, true);
     DrawCube(g_LightPos, 0.0f, { 0.25f, 0.25f, 0.25f }, RGB8(255, 255, 0), false);
 
@@ -728,6 +743,7 @@ static bool Update(HWND hwnd, float dt) {
     };
 
     bool changed = false;
+    if (pressed('K')) g_Skin = (g_Skin + 1) % SKIN_COUNT;
     if (pressed('T')) { g_CapFPS = !g_CapFPS; changed = true; }
     if (pressed('F')) { SpawnBouncers(); changed = true; }
     if (pressed('C')) { g_BouncerCount = 0; changed = true; }
@@ -813,7 +829,12 @@ static void DrawHUD(int fps, int baseFps, float workMs, float physicsMs) {
     snprintf(text, sizeof(text), "SHADOWS: %s  COLLIDE: %s", g_BouncerShadows ? "ON" : "OFF",
              g_Collisions ? "ON" : "OFF");
     DrawText(10, 90, text, black);
-    DrawText(10, SCREEN_HEIGHT - 24, "F: +50 CUBES  C: CLEAR  V: MODE", black);
+    const Skin& skin = g_Skins[g_Skin];
+    if (skin.face && !skin.face->pixels) {
+        snprintf(text, sizeof(text), "NO %s", skin.file);
+        DrawText(10, 110, text, black);
+    }
+    DrawText(10, SCREEN_HEIGHT - 24, "F: +50 CUBES  C: CLEAR  V: MODE  K: SKIN", black);
 }
 
 static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -854,10 +875,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     InitFont();
     InitStaircase();
     InitCoins();
-    if (!LoadTexture("assets\\textures\\face.tex", g_FaceTexture)) {
-        MessageBoxA(NULL, "Could not load assets\\textures\\face.tex next to the .exe.\n"
-                          "The game will run without the face.", "Texture missing", MB_ICONWARNING);
-    }
+    LoadTexture("assets\\textures\\face.tex", g_FaceTexture);
+    LoadTexture("assets\\textures\\face2.tex", g_Face2Texture);
 
     WNDCLASSA wc = {};
     wc.lpfnWndProc = WindowProc;

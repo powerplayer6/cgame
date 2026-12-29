@@ -10,7 +10,8 @@
 //   Square          stress test: remove them all
 //   Circle          stress test: cycle cube shadows / collisions on and off
 //   Start           respawn (resets coins once you have them all)
-//   Select          toggle 60 FPS cap
+//   Select          toggle 60 FPS cap (acts when released)
+//   Select + Cross  next player skin
 //   HOME            quit
 
 #include <pspkernel.h>
@@ -48,8 +49,6 @@ struct Vertex { uint32_t color; float x, y, z; };
 
 static unsigned int __attribute__((aligned(16))) g_List[262144]; // 1 MB
 
-static const uint32_t PLAYER_PINK = RGB8(0xE7, 0x72, 0xA6);
-
 // -----------------------------------------------------------------------------
 // Textures (.tex files made by png2tex.py)
 // -----------------------------------------------------------------------------
@@ -57,7 +56,18 @@ struct TexVertex { float u, v; uint32_t color; float x, y, z; }; // the GU needs
 #define VERTEX_TEX (GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D)
 
 struct Texture { int w, h; void* pixels; };
-static Texture g_FaceTexture = { 0, 0, NULL };
+static Texture g_FaceTexture  = { 0, 0, NULL }; // face.tex
+static Texture g_Face2Texture = { 0, 0, NULL }; // face2.tex
+
+// Player skins, in the order Select + Cross cycles through them
+struct Skin { uint32_t color; const Texture* face; const char* file; }; // color 0 = per-face colors
+static const Skin g_Skins[] = {
+    { 0,                       NULL,            NULL        }, // default
+    { RGB8(0xE7, 0x72, 0xA6), &g_FaceTexture,  "FACE.TEX"  },
+    { RGB8(0xC6, 0xCD, 0xD0), &g_Face2Texture, "FACE2.TEX" }
+};
+#define SKIN_COUNT ((int)(sizeof(g_Skins) / sizeof(g_Skins[0])))
+static int g_Skin = 0;
 
 // name is relative to the folder containing the EBOOT (taken from argv[0])
 static bool LoadTexture(const char* program, const char* name, Texture& tex) {
@@ -538,9 +548,9 @@ static uint32_t Shade(uint32_t color, float intensity) {
 }
 
 // color == 0 uses the per-face colors. lit == false draws flat color.
-// hasFace puts the face texture on the front side.
+// face, if given and loaded, is drawn on the front side.
 static void DrawCube(float3 pos, float yaw, float3 scale, uint32_t color, bool lit,
-                     bool hasFace = false) {
+                     const Texture* face = NULL) {
     float s = sinf(yaw), c = cosf(yaw);
     float3 w[8];
     for (int i = 0; i < 8; ++i) w[i] = ToWorld(g_CubeVertices[i], pos, s, c, scale);
@@ -550,7 +560,7 @@ static void DrawCube(float3 pos, float yaw, float3 scale, uint32_t color, bool l
     for (int i = 0; i < 6; ++i) {
         const Face& f = g_CubeFaces[i];
         uint32_t col = color ? color : f.color;
-        const bool textured = hasFace && i == 1 && g_FaceTexture.pixels; // 1 = front (+Z)
+        const bool textured = face && face->pixels && i == 1; // 1 = front (+Z)
         if (textured) col = RGB8(255, 255, 255); // don't tint the picture pink
 
         if (lit) {
@@ -575,7 +585,8 @@ static void DrawCube(float3 pos, float yaw, float3 scale, uint32_t color, bool l
             }
             sceGuEnable(GU_TEXTURE_2D);
             sceGuTexMode(GU_PSM_5650, 0, 0, 0); // not swizzled
-            sceGuTexImage(0, g_FaceTexture.w, g_FaceTexture.h, g_FaceTexture.w, g_FaceTexture.pixels);
+            sceGuTexImage(0, face->w, face->h, face->w, face->pixels);
+            sceGuTexFlush(); // the image may differ from the last one drawn
             sceGuTexFunc(GU_TFX_MODULATE, GU_TCC_RGB); // texture x lighting
             sceGuTexFilter(GU_NEAREST, GU_NEAREST);
             sceGuTexScale(1.0f, 1.0f);
@@ -766,7 +777,7 @@ static void RenderFrame(int fps, int baseFps, float workMs, float physicsMs) {
 
     // 3. Solid objects
     sceGuEnable(GU_DEPTH_TEST);
-    DrawCube(bodyPos, g_PlayerYaw, body, PLAYER_PINK, true, true);
+    DrawCube(bodyPos, g_PlayerYaw, body, g_Skins[g_Skin].color, true, g_Skins[g_Skin].face);
     for (int i = 0; i < TOTAL_STEPS; ++i)
         DrawCube(g_Platforms[i].pos, 0.0f, g_Platforms[i].scale, g_Platforms[i].color, true);
     const float3 lightSize = { 0.25f, 0.25f, 0.25f };
@@ -801,7 +812,11 @@ static void RenderFrame(int fps, int baseFps, float workMs, float physicsMs) {
     snprintf(text, sizeof(text), "SHADOWS: %s  COLLIDE: %s", g_BouncerShadows ? "ON" : "OFF",
              g_Collisions ? "ON" : "OFF");
     DrawText(8, 80, text, black);
-    if (!g_FaceTexture.pixels) DrawText(8, 98, "NO FACE.TEX", black);
+    const Skin& skin = g_Skins[g_Skin];
+    if (skin.face && !skin.face->pixels) {
+        snprintf(text, sizeof(text), "NO %s", skin.file);
+        DrawText(8, 98, text, black);
+    }
     DrawText(8, SCREEN_HEIGHT - 22, "TRI: +50  SQUARE: CLEAR  O: MODE", black);
 
     sceGuFinish();
@@ -852,7 +867,20 @@ static float Axis(unsigned char raw) {
 static float Clamp(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
 static void Update(const SceCtrlData& pad, unsigned int pressed, float dt) {
-    if (pressed & PSP_CTRL_SELECT) g_CapFPS = !g_CapFPS;
+    // Select + Cross changes skin. Select alone toggles the FPS cap on release,
+    // so that starting the combo doesn't toggle it too.
+    static bool comboUsed = false;
+    static bool selectWasDown = false;
+    const bool selectDown = (pad.Buttons & PSP_CTRL_SELECT) != 0;
+    if (selectDown && (pad.Buttons & PSP_CTRL_CROSS) &&
+        (pressed & (PSP_CTRL_SELECT | PSP_CTRL_CROSS))) {
+        g_Skin = (g_Skin + 1) % SKIN_COUNT;
+        comboUsed = true;
+    }
+    if (!selectDown && selectWasDown && !comboUsed) g_CapFPS = !g_CapFPS;
+    // stays set until both are let go, so releasing Select first doesn't cause a jump
+    if (!selectDown && !(pad.Buttons & PSP_CTRL_CROSS)) comboUsed = false;
+    selectWasDown = selectDown;
     if (pressed & PSP_CTRL_START) {
         g_PlayerPos = SPAWN;
         g_PlayerVelY = 0.0f;
@@ -893,7 +921,7 @@ static void Update(const SceCtrlData& pad, unsigned int pressed, float dt) {
     g_PlayerPos.z = Clamp(g_PlayerPos.z, -15.5f, 15.5f);
 
     // Jump and gravity
-    if ((pad.Buttons & PSP_CTRL_CROSS) && g_IsGrounded) {
+    if ((pad.Buttons & PSP_CTRL_CROSS) && !selectDown && !comboUsed && g_IsGrounded) {
         g_PlayerVelY = JUMP_FORCE;
         g_IsGrounded = false;
         g_PlayerSquash.v += 3.0f;
@@ -946,7 +974,9 @@ int main(int argc, char* argv[]) {
     InitCoins();
     InitGround();
     InitGraphics();
-    LoadTexture(argc > 0 ? argv[0] : NULL, "assets/textures/face.tex", g_FaceTexture);
+    const char* program = argc > 0 ? argv[0] : NULL;
+    LoadTexture(program, "assets/textures/face.tex", g_FaceTexture);
+    LoadTexture(program, "assets/textures/face2.tex", g_Face2Texture);
 
     SceInt64 last = sceKernelGetSystemTimeWide();
     SceInt64 fpsStart = last;
@@ -978,10 +1008,12 @@ int main(int argc, char* argv[]) {
         unsigned int pressed = pad.Buttons & ~previousButtons;
         previousButtons = pad.Buttons;
 
-        if (pressed & (PSP_CTRL_SELECT | PSP_CTRL_TRIANGLE | PSP_CTRL_SQUARE | PSP_CTRL_CIRCLE)) mixed = true;
+        const bool capBefore = g_CapFPS;
+        if (pressed & (PSP_CTRL_TRIANGLE | PSP_CTRL_SQUARE | PSP_CTRL_CIRCLE)) mixed = true;
 
         SceInt64 workStart = sceKernelGetSystemTimeWide();
         Update(pad, pressed, dt);
+        if (g_CapFPS != capBefore) mixed = true;
         RenderFrame(fps, baseFps[g_CapFPS], workMs, physicsMs);
         workSum += (float)(sceKernelGetSystemTimeWide() - workStart) * 0.001f;
 
