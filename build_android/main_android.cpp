@@ -1,17 +1,17 @@
 // Spiral Staircase Platformer - Android port (NativeActivity + EGL + GLES2)
 //
 // Controls
-//   Gamepad:  identical to XInput on PC
+//   Gamepad:
 //     left stick   move/strafe, right stick   orbit camera
 //     A jump, Y spawn, X clear, B cycle mode
 //     LB/RB turn, D-pad up/down zoom
 //     Start respawn, Back toggle FPS cap, Back+A skin
-//   Touch:
-//     left half   virtual analog stick (drag)
-//     right half  drag = orbit camera, tap = jump
-//     bottom-right JUMP button
-//
-// Build: see build_android.bat  (uses docker + NDK)
+//   Touch (when controls are visible):
+//     left side    virtual analog stick
+//     right side   drag = orbit camera, tap = jump
+//     JUMP button, utility buttons (+50 CLR MODE RSPN)
+//     CTRL button (top-right, always visible) toggles on-screen controls
+//   On-screen controls auto-hide when any gamepad input is used.
 
 #include <android_native_app_glue.h>
 #include <android/log.h>
@@ -37,15 +37,12 @@ static float Random(float lo, float hi) { return lo + (hi - lo) * (rand() / (flo
 // =============================================================================
 //   COLOR
 // =============================================================================
-// GLES color attribute is 4x uint8 read as RGBA (little-endian = RR GG BB AA
-// for a uint32). We store ABGR to match that, exactly like the original RGB8
-// but with RGB in memory order R,G,B.
 #define RGB8(r, g, b) (0xFF000000u | ((uint32_t)(b) << 16) | ((uint32_t)(g) << 8) | (uint32_t)(r))
 static const uint32_t HAZE    = RGB8(0xC8, 0xE1, 0xF0);
 static const uint32_t SKY_TOP = RGB8(0x3A, 0x7B, 0xD5);
 
 // =============================================================================
-//   GAME STATE (verbatim from PC/PSP versions)
+//   GAME STATE
 // =============================================================================
 static const float3 g_CubeVertices[8] = {
     {-0.5f, -0.5f, -0.5f}, { 0.5f, -0.5f, -0.5f}, { 0.5f,  0.5f, -0.5f}, {-0.5f,  0.5f, -0.5f},
@@ -54,12 +51,12 @@ static const float3 g_CubeVertices[8] = {
 
 struct Face { int v[4]; float3 normal; uint32_t color; };
 static const Face g_CubeFaces[6] = {
-    { {0, 1, 2, 3}, { 0.0f,  0.0f, -1.0f}, RGB8(0xE7, 0x4C, 0x3C) }, // Back
-    { {5, 4, 7, 6}, { 0.0f,  0.0f,  1.0f}, RGB8(0x2E, 0xCC, 0x71) }, // Front
-    { {4, 0, 3, 7}, {-1.0f,  0.0f,  0.0f}, RGB8(0x34, 0x98, 0xDB) }, // Left
-    { {1, 5, 6, 2}, { 1.0f,  0.0f,  0.0f}, RGB8(0xF1, 0xC4, 0x0F) }, // Right
-    { {4, 5, 1, 0}, { 0.0f, -1.0f,  0.0f}, RGB8(0x9B, 0x59, 0xB6) }, // Bottom
-    { {3, 2, 6, 7}, { 0.0f,  1.0f,  0.0f}, RGB8(0xE6, 0x7E, 0x22) }  // Top
+    { {0, 1, 2, 3}, { 0.0f,  0.0f, -1.0f}, RGB8(0xE7, 0x4C, 0x3C) },
+    { {5, 4, 7, 6}, { 0.0f,  0.0f,  1.0f}, RGB8(0x2E, 0xCC, 0x71) },
+    { {4, 0, 3, 7}, {-1.0f,  0.0f,  0.0f}, RGB8(0x34, 0x98, 0xDB) },
+    { {1, 5, 6, 2}, { 1.0f,  0.0f,  0.0f}, RGB8(0xF1, 0xC4, 0x0F) },
+    { {4, 5, 1, 0}, { 0.0f, -1.0f,  0.0f}, RGB8(0x9B, 0x59, 0xB6) },
+    { {3, 2, 6, 7}, { 0.0f,  1.0f,  0.0f}, RGB8(0xE6, 0x7E, 0x22) }
 };
 
 struct Platform { float3 pos, scale; uint32_t color; };
@@ -80,6 +77,18 @@ static float g_CamPitch = 0.35f;
 static float g_CamDistance = 8.0f;
 
 static bool g_CapFPS = true;
+
+// Touch input state (declared early: RenderScene draws the on-screen stick knob)
+static int g_StickPointer = -1;
+static float g_StickStartX, g_StickStartY, g_StickCurX, g_StickCurY;
+static int g_CamPointer = -1;
+static float g_CamLastX, g_CamLastY;
+static double g_CamDownTime = 0.0;
+static bool g_CamMoved = false;
+static int g_JumpPointer = -1;
+
+// On-screen control visibility
+static bool g_ShowControls = true;
 
 static const float MOVE_SPEED = 4.5f;
 static const float JUMP_FORCE = 7.0f;
@@ -105,18 +114,17 @@ static bool g_BouncerShadows = true;
 static bool g_Collisions = true;
 static double g_PhysicsSum = 0.0;
 
-// skins (no PNG loader here - a small procedural face for each)
 struct Skin { uint32_t color; int faceKind; };
 static const Skin g_Skins[] = {
-    { 0,                       0 },  // default (per-face colors)
-    { RGB8(0xE7, 0x72, 0xA6),  1 },  // pink
-    { RGB8(0xC6, 0xCD, 0xD0),  2 },  // grey
+    { 0,                       0 },
+    { RGB8(0xE7, 0x72, 0xA6),  1 },
+    { RGB8(0xC6, 0xCD, 0xD0),  2 },
 };
 static const int SKIN_COUNT = (int)(sizeof(g_Skins) / sizeof(g_Skins[0]));
 static int g_Skin = 0;
 
 // =============================================================================
-//   GAME LOGIC (identical to PC version)
+//   GAME LOGIC
 // =============================================================================
 static void UpdateSquash(Squash& q, float velY, float dt) {
     float target = 1.0f + std::min(fabsf(velY) * 0.04f, 0.3f);
@@ -315,7 +323,7 @@ static void ResolvePlatformCollisions() {
 // =============================================================================
 //   MATH (mat4)
 // =============================================================================
-struct Mat4 { float m[16]; };   // column-major
+struct Mat4 { float m[16]; };
 static Mat4 Mul(const Mat4& a, const Mat4& b) {
     Mat4 r = {};
     for (int c = 0; c < 4; ++c)
@@ -406,13 +414,8 @@ static void InitFont() {
     SetChar('-', { 0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00 });
     SetChar('.', { 0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C });
     SetChar('!', { 0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04 });
-    SetChar(127, { 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F }); // solid block
+    SetChar(127, { 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F });
     SetChar(' ', { });
-    // pad all other chars to space
-    for (int c = 0; c < 128; ++c)
-        if (g_Font[c][0] == 0 && g_Font[c][3] == 0 && c != ' ') {
-            // leave undefined chars blank
-        }
 }
 
 // =============================================================================
@@ -428,7 +431,6 @@ static bool g_HasWindow = false;
 static GLuint g_SolidProg = 0, g_TexProg = 0, g_HudProg = 0, g_SkyProg = 0;
 static GLuint g_FontTex = 0;
 
-// uniform/attrib locations
 static GLuint g_SolidMVP, g_SolidMV, g_SolidFogColor, g_SolidFogStart, g_SolidFogEnd;
 static GLint  g_SolidPos, g_SolidCol;
 static GLuint g_TexMVP, g_TexMV, g_TexFogColor, g_TexFogStart, g_TexFogEnd, g_TexSampler;
@@ -438,16 +440,15 @@ static GLint  g_HudPos, g_HudUV;
 static GLuint g_SkyTop, g_SkyHaze, g_SkyHorizon;
 static GLint  g_SkyPos;
 
-// vertex pools
 struct V3C   { float x, y, z; uint32_t color; };
 struct V3CT  { float x, y, z; uint32_t color; float u, v; };
 struct V2CT  { float x, y; float u, v; };
 
-static V3C  g_SolidPool[160000];   // ~2.5 MB
+static V3C  g_SolidPool[160000];
 static int  g_SolidCount;
 static V3CT g_TexPool[2000];
 static int  g_TexCount;
-static V2CT g_HudPool[20000];
+static V2CT g_HudPool[40000];
 static int  g_HudCount;
 
 static const int MAX_GROUND = 32 * 32 * 6;
@@ -465,7 +466,6 @@ static GLuint CompileShader(GLenum type, const char* src) {
     }
     return s;
 }
-
 static GLuint LinkProgram(const char* vs, const char* fs) {
     GLuint v = CompileShader(GL_VERTEX_SHADER, vs);
     GLuint f = CompileShader(GL_FRAGMENT_SHADER, fs);
@@ -608,7 +608,6 @@ static void InitGL() {
     g_SkyHorizon = glGetUniformLocation(g_SkyProg, "uHorizon");
     g_SkyPos     = glGetAttribLocation(g_SkyProg, "aPos");
 
-    // --- ground (fixed, built once) ---
     int n = 0;
     for (int z = 0; z < 32; ++z)
         for (int x = 0; x < 32; ++x) {
@@ -623,7 +622,6 @@ static void InitGL() {
             g_GroundVerts[n++] = { x0, 0.0f, z1, color };
         }
 
-    // --- font texture 1024x8 (cells 8x8, glyph 5x7) ---
     static uint8_t fontPixels[1024 * 8 * 4];
     memset(fontPixels, 0, sizeof(fontPixels));
     for (int c = 0; c < 128; ++c)
@@ -684,7 +682,6 @@ static void DrawCubeSolid(float3 pos, float yaw, float3 scale, uint32_t color, b
         float3 n = { f.normal.x * c - f.normal.z * s, f.normal.y, f.normal.x * s + f.normal.z * c };
         float3 center = { pos.x + n.x * 0.5f * scale.x, pos.y + n.y * 0.5f * scale.y,
                           pos.z + n.z * 0.5f * scale.z };
-        // face culling: only faces towards the camera
         float dx = g_PlayerPos.x + g_CamDistance * sinf(g_CamYaw) * cosf(g_CamPitch) - center.x;
         float dy = g_PlayerPos.y + g_CamDistance * sinf(g_CamPitch) - center.y;
         float dz = g_PlayerPos.z - g_CamDistance * cosf(g_CamYaw) * cosf(g_CamPitch) - center.z;
@@ -702,20 +699,14 @@ static void DrawCubeSolid(float3 pos, float yaw, float3 scale, uint32_t color, b
 }
 
 static void DrawCubeTextured(float3 pos, float yaw, float3 scale, uint32_t color) {
-    // Draws the "face" texture on the front face with simple procedural texture
-    // (matches PC's FACE texture behaviour if no face.tex is present)
     float s = sinf(yaw), c = cosf(yaw);
     float3 w[8];
     for (int i = 0; i < 8; ++i) w[i] = ToWorld(g_CubeVertices[i], pos, s, c, scale);
-    // We only have a procedural face: two dark eyes and a mouth on a light face.
-    // Instead of a full texture, draw a solid base then overlay a tiny quad for eyes/mouth.
     DrawCubeSolid(pos, yaw, scale, color, true);
 
-    // front face quad coordinates
     const Face& f = g_CubeFaces[1];
     float3 p0 = w[f.v[0]], p1 = w[f.v[1]], p2 = w[f.v[2]], p3 = w[f.v[3]];
     uint32_t dark = RGB8(0x00, 0x00, 0x00);
-    // eyes
     auto quadInFront = [&](float u0, float v0, float u1, float v1, uint32_t col) {
         auto lerp = [](const float3& a, const float3& b, float t) {
             return float3{ a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t };
@@ -724,7 +715,6 @@ static void DrawCubeTextured(float3 pos, float yaw, float3 scale, uint32_t color
         float3 c2 = lerp(p3, p2, u1); float3 d = lerp(p3, p2, u0);
         float3 A = lerp(a, d, v0); float3 B = lerp(b, c2, v0);
         float3 C = lerp(b, c2, v1); float3 D = lerp(a, d, v1);
-        // slight offset toward camera
         float3 n = { f.normal.x * c - f.normal.z * s, f.normal.y, f.normal.x * s + f.normal.z * c };
         A.x += n.x * 0.001f; A.y += n.y * 0.001f; A.z += n.z * 0.001f;
         B.x += n.x * 0.001f; B.y += n.y * 0.001f; B.z += n.z * 0.001f;
@@ -732,9 +722,9 @@ static void DrawCubeTextured(float3 pos, float yaw, float3 scale, uint32_t color
         D.x += n.x * 0.001f; D.y += n.y * 0.001f; D.z += n.z * 0.001f;
         EmitQuad(A, B, C, D, col);
     };
-    quadInFront(0.15f, 0.25f, 0.35f, 0.45f, dark);  // left eye
-    quadInFront(0.65f, 0.25f, 0.85f, 0.45f, dark);  // right eye
-    quadInFront(0.25f, 0.65f, 0.75f, 0.80f, dark);  // mouth
+    quadInFront(0.15f, 0.25f, 0.35f, 0.45f, dark);
+    quadInFront(0.65f, 0.25f, 0.85f, 0.45f, dark);
+    quadInFront(0.25f, 0.65f, 0.75f, 0.80f, dark);
 }
 
 static float Cross(const float3& o, const float3& a, const float3& b) {
@@ -766,12 +756,13 @@ static void DrawShadow(float3 pos, float yaw, float3 scale) {
     }
     --n;
     if (n < 3) return;
-    uint32_t col = 0x80000000u; // black, 50% alpha
+    uint32_t col = 0x80000000u;
     for (int i = 1; i + 1 < n; ++i)
         EmitTri(hull[0], hull[i], hull[i + 1], col);
 }
 
 static void DrawText(int x, int y, const char* text, uint32_t color, int scale) {
+    (void)color;
     for (; *text; ++text, x += 6 * scale) {
         int c = *text & 127;
         float u0 = (float)(c * 8) / 1024.0f;
@@ -789,19 +780,16 @@ static void DrawText(int x, int y, const char* text, uint32_t color, int scale) 
         g_HudPool[g_HudCount++] = { x1, y0, u1, v0 };
         g_HudPool[g_HudCount++] = { x1, y1, u1, v1 };
         g_HudPool[g_HudCount++] = { x0, y1, u0, v1 };
-        (void)color;
     }
 }
 
-static void DrawHudQuadPixels(float px, float py, float pw, float ph, uint32_t color) {
-    // draw a solid block using the "block" char (127) as a stretchable white texel
-    float u = (127 * 8 + 2.5f) / 1024.0f;   // middle of block char
+static void DrawHudQuadPixels(float px, float py, float pw, float ph) {
+    float u = (127 * 8 + 2.5f) / 1024.0f;
     float v = 3.5f / 8.0f;
     float x0 = 2.0f * px / g_Width - 1.0f;
     float y0 = 1.0f - 2.0f * py / g_Height;
     float x1 = 2.0f * (px + pw) / g_Width - 1.0f;
     float y1 = 1.0f - 2.0f * (py + ph) / g_Height;
-    (void)color;
     if (g_HudCount + 6 > (int)(sizeof(g_HudPool) / sizeof(g_HudPool[0]))) return;
     g_HudPool[g_HudCount++] = { x0, y0, u, v };
     g_HudPool[g_HudCount++] = { x1, y0, u, v };
@@ -832,10 +820,21 @@ static void DrawSolidPool(const Mat4& mvp, const Mat4& mv, float fogStart, float
     glDisableVertexAttribArray(g_SolidCol);
 }
 
+static float JumpBtnSize() { return g_Height * 0.18f; }
+static float JumpBtnX() { return g_Width - JumpBtnSize() - 20; }
+static float JumpBtnY() { return g_Height - JumpBtnSize() - 20; }
+
+static float CtrlBtnSize() { return g_Height * 0.10f; }
+static float CtrlBtnX() { return g_Width - CtrlBtnSize() - 10; }
+static float CtrlBtnY() { return 10; }
+
+static float UtilBtnSize() { return g_Height * 0.09f; }
+static float UtilBtnY() { return g_Height - UtilBtnSize() - 10; }
+static float UtilBtnX(int i) { return 10 + i * (UtilBtnSize() + 8); }
+
 static void RenderScene(int fps, int baseFps, float workMs, float physicsMs) {
     if (!g_HasWindow || g_Width == 0 || g_Height == 0) return;
 
-    // camera
     float3 eye = {
         g_PlayerPos.x + g_CamDistance * sinf(g_CamYaw) * cosf(g_CamPitch),
         g_PlayerPos.y + g_CamDistance * sinf(g_CamPitch),
@@ -858,7 +857,7 @@ static void RenderScene(int fps, int baseFps, float workMs, float physicsMs) {
     glClearColor(fogCol[0], fogCol[1], fogCol[2], 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-    // --- sky (depth test off) ---
+    // --- sky ---
     glDisable(GL_DEPTH_TEST);
     glDepthMask(GL_FALSE);
     glUseProgram(g_SkyProg);
@@ -881,7 +880,7 @@ static void RenderScene(int fps, int baseFps, float workMs, float physicsMs) {
     for (int i = 0; i < MAX_GROUND; ++i) g_SolidPool[g_SolidCount++] = g_GroundVerts[i];
     DrawSolidPool(mvp, view, fogStart, fogEnd, fogCol);
 
-    // --- shadows (alpha blend, depth write off) ---
+    // --- shadows ---
     g_SolidCount = 0;
     float h = g_PlayerSquash.h, w = 1.0f / sqrtf(h);
     float3 body = { w, h, w };
@@ -909,11 +908,8 @@ static void RenderScene(int fps, int baseFps, float workMs, float physicsMs) {
     // --- solid objects ---
     g_SolidCount = 0;
     const Skin& skin = g_Skins[g_Skin];
-    if (skin.faceKind == 0) {
-        DrawCubeSolid(bodyPos, g_PlayerYaw, body, skin.color, true);
-    } else {
-        DrawCubeTextured(bodyPos, g_PlayerYaw, body, skin.color);
-    }
+    if (skin.faceKind == 0) DrawCubeSolid(bodyPos, g_PlayerYaw, body, skin.color, true);
+    else DrawCubeTextured(bodyPos, g_PlayerYaw, body, skin.color);
     for (const Platform& p : g_Platforms) DrawCubeSolid(p.pos, 0.0f, p.scale, p.color, true);
     DrawCubeSolid(g_LightPos, 0.0f, { 0.25f, 0.25f, 0.25f }, RGB8(255, 255, 0), false);
 
@@ -940,7 +936,7 @@ static void RenderScene(int fps, int baseFps, float workMs, float physicsMs) {
     g_HudCount = 0;
     int scale = g_Height >= 720 ? 3 : 2;
     char text[96];
-    uint32_t black = 0xFF000000u; // ABGR: black opaque
+    uint32_t black = 0xFF000000u;
     int hx = 10, hy = 10;
     snprintf(text, sizeof(text), "FPS: %d %s", fps, g_CapFPS ? "[CAP]" : "[UNCAPPED]");
     DrawText(hx, hy, text, black, scale); hy += 8 * scale;
@@ -957,18 +953,48 @@ static void RenderScene(int fps, int baseFps, float workMs, float physicsMs) {
              g_BouncerShadows ? "ON" : "OFF", g_Collisions ? "ON" : "OFF");
     DrawText(hx, hy, text, black, scale);
 
-    // JUMP button (visual + touch area defined below)
-    float btnSize = g_Height * 0.18f;
-    float bx = g_Width - btnSize - 20;
-    float by = g_Height - btnSize - 20;
-    DrawHudQuadPixels(bx, by, btnSize, btnSize, 0x80FFFFFFu);
-    DrawText((int)(bx + btnSize * 0.15f), (int)(by + btnSize * 0.35f), "JUMP", 0xFF000000u, scale);
+    // On-screen controls
+    if (g_ShowControls) {
+        DrawHudQuadPixels(JumpBtnX(), JumpBtnY(), JumpBtnSize(), JumpBtnSize());
+        DrawText((int)(JumpBtnX() + JumpBtnSize() * 0.15f),
+                 (int)(JumpBtnY() + JumpBtnSize() * 0.35f), "JUMP", 0xFF000000u, scale);
+
+        // utility buttons
+        static const char* labels[4] = { "+50", "CLR", "MODE", "RSPN" };
+        for (int i = 0; i < 4; ++i) {
+            DrawHudQuadPixels(UtilBtnX(i), UtilBtnY(), UtilBtnSize(), UtilBtnSize());
+            DrawText((int)(UtilBtnX(i) + UtilBtnSize() * 0.1f),
+                     (int)(UtilBtnY() + UtilBtnSize() * 0.35f), labels[i], 0xFF000000u, scale);
+        }
+
+        // movement stick ring + knob
+        float r = g_Height * 0.12f;
+        float cx = g_Width * 0.18f, cy = g_Height - r - 30;
+        DrawHudQuadPixels(cx - r, cy - r * 0.35f, r * 2, r * 0.7f);
+        float kx = cx, ky = cy;
+        if (g_StickPointer >= 0) {
+            float radius = g_Height * 0.15f;
+            float dx = (g_StickCurX - g_StickStartX) / radius;
+            float dy = (g_StickCurY - g_StickStartY) / radius;
+            if (dx > 1) dx = 1; if (dx < -1) dx = -1;
+            if (dy > 1) dy = 1; if (dy < -1) dy = -1;
+            kx = cx + dx * r;
+            ky = cy + dy * r;
+        }
+        float kr = r * 0.45f;
+        DrawHudQuadPixels(kx - kr, ky - kr, kr * 2, kr * 2);
+    }
+
+    // CTRL toggle is always visible
+    DrawHudQuadPixels(CtrlBtnX(), CtrlBtnY(), CtrlBtnSize(), CtrlBtnSize());
+    DrawText((int)(CtrlBtnX() + CtrlBtnSize() * 0.15f),
+             (int)(CtrlBtnY() + CtrlBtnSize() * 0.35f), "CTRL", 0xFF000000u, scale);
 
     glUseProgram(g_HudProg);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, g_FontTex);
     glUniform1i(g_HudSampler, 0);
-    glUniform4f(g_HudColor, 1.0f, 1.0f, 1.0f, 1.0f); // the font texture is white, we use it as alpha mask
+    glUniform4f(g_HudColor, 1.0f, 1.0f, 1.0f, 1.0f);
     glEnableVertexAttribArray(g_HudPos);
     glEnableVertexAttribArray(g_HudUV);
     glVertexAttribPointer(g_HudPos, 2, GL_FLOAT, GL_FALSE, sizeof(V2CT), &g_HudPool[0].x);
@@ -984,8 +1010,8 @@ static void RenderScene(int fps, int baseFps, float workMs, float physicsMs) {
 // =============================================================================
 //   INPUT STATE
 // =============================================================================
-static float g_MoveX = 0.0f, g_MoveY = 0.0f;       // -1..1 (from stick or touch)
-static bool  g_JumpPressed = false;                // edge (consumed each Update)
+static float g_MoveX = 0.0f, g_MoveY = 0.0f;
+static bool  g_JumpPressed = false;
 static bool  g_SpawnPressed = false;
 static bool  g_ClearPressed = false;
 static bool  g_CyclePressed = false;
@@ -993,30 +1019,13 @@ static bool  g_RespawnPressed = false;
 static bool  g_CapPressed = false;
 static bool  g_SkinPressed = false;
 static bool  g_TurnLeft = false, g_TurnRight = false;
-static float g_ZoomDelta = 0.0f;                  // accumulated per-frame
-static float g_LookX = 0.0f, g_LookY = 0.0f;      // -1..1 analog look
-
-// Touch tracking
-static int g_StickPointer = -1;
-static float g_StickStartX, g_StickStartY, g_StickCurX, g_StickCurY;
-static int g_CamPointer = -1;
-static float g_CamLastX, g_CamLastY;
-static double g_CamDownTime = 0.0;
-static bool g_CamMoved = false;
-static int g_JumpPointer = -1;
-
-static float AxisVal(unsigned char v) {
-    float f = ((float)v - 127.5f) / 127.5f;
-    const float dead = 0.25f;
-    if (fabsf(f) < dead) return 0.0f;
-    return (f > 0.0f ? f - dead : f + dead) / (1.0f - dead);
-}
+static float g_ZoomDelta = 0.0f;
+static float g_LookX = 0.0f, g_LookY = 0.0f;
 
 // =============================================================================
 //   GAME UPDATE
 // =============================================================================
 static void UpdateGame(float dt) {
-    // --- input mapping ---
     float mx = g_MoveX, my = g_MoveY;
     float len = sqrtf(mx*mx + my*my);
     if (len > 1.0f) { mx /= len; my /= len; }
@@ -1025,17 +1034,17 @@ static void UpdateGame(float dt) {
     if (g_TurnRight) g_CamYaw += TURN_SPEED * dt;
     if (g_CamYaw > 1e6f || g_CamYaw < -1e6f) g_CamYaw = fmodf(g_CamYaw, 6.2831853f);
 
-    // analog look (right stick)
+    // right analog stick rotates camera
     g_CamYaw += g_LookX * 2.8f * dt;
     g_CamPitch = Clamp(g_CamPitch - g_LookY * 1.8f * dt, 0.05f, 1.4f);
 
     if (len > 0.0f) g_PlayerYaw = g_CamYaw;
 
+    // Left/right movement fix
     float s = sinf(g_PlayerYaw), c = cosf(g_PlayerYaw);
-    g_PlayerPos.x = Clamp(g_PlayerPos.x + (-s * my + c * mx) * MOVE_SPEED * dt, -15.5f, 15.5f);
-    g_PlayerPos.z = Clamp(g_PlayerPos.z + ( c * my + s * mx) * MOVE_SPEED * dt, -15.5f, 15.5f);
+    g_PlayerPos.x = Clamp(g_PlayerPos.x + (-s * my - c * mx) * MOVE_SPEED * dt, -15.5f, 15.5f);
+    g_PlayerPos.z = Clamp(g_PlayerPos.z + ( c * my - s * mx) * MOVE_SPEED * dt, -15.5f, 15.5f);
 
-    // one-shot actions
     if (g_SpawnPressed)   SpawnBouncers();
     if (g_ClearPressed)   g_BouncerCount = 0;
     if (g_CyclePressed) {
@@ -1051,7 +1060,6 @@ static void UpdateGame(float dt) {
     g_SpawnPressed = g_ClearPressed = g_CyclePressed = false;
     g_RespawnPressed = g_CapPressed = g_SkinPressed = false;
 
-    // jump / gravity
     const bool wasGrounded = g_IsGrounded;
     if (g_JumpPressed && g_IsGrounded) {
         g_PlayerVelY = JUMP_FORCE;
@@ -1099,11 +1107,8 @@ static void UpdateGame(float dt) {
 // =============================================================================
 //   ANDROID INPUT
 // =============================================================================
-static bool TouchInJumpButton(float x, float y) {
-    float btnSize = g_Height * 0.18f;
-    float bx = g_Width - btnSize - 20;
-    float by = g_Height - btnSize - 20;
-    return x >= bx && x <= bx + btnSize && y >= by && y <= by + btnSize;
+static bool TouchInRect(float x, float y, float rx, float ry, float rw, float rh) {
+    return x >= rx && x <= rx + rw && y >= ry && y <= ry + rh;
 }
 
 static int32_t HandleInput(struct android_app* app, AInputEvent* event) {
@@ -1115,6 +1120,9 @@ static int32_t HandleInput(struct android_app* app, AInputEvent* event) {
         int32_t action = AKeyEvent_getAction(event);
         bool down = (action == AKEY_EVENT_ACTION_DOWN);
         bool up   = (action == AKEY_EVENT_ACTION_UP);
+        if (down || up) {
+            g_ShowControls = false;
+        }
         if (down) {
             switch (key) {
                 case AKEYCODE_BUTTON_A:     g_JumpPressed = true; break;
@@ -1126,7 +1134,7 @@ static int32_t HandleInput(struct android_app* app, AInputEvent* event) {
                 case AKEYCODE_BUTTON_R1:    g_TurnRight = true; break;
                 case AKEYCODE_DPAD_UP:      g_ZoomDelta -= 1.0f; break;
                 case AKEYCODE_DPAD_DOWN:    g_ZoomDelta += 1.0f; break;
-                case AKEYCODE_BUTTON_SELECT: /* handled on release */ break;
+                case AKEYCODE_BUTTON_SELECT: break;
                 case AKEYCODE_BACK:         g_CapPressed = true; break;
                 default: break;
             }
@@ -1145,11 +1153,21 @@ static int32_t HandleInput(struct android_app* app, AInputEvent* event) {
     if (type == AINPUT_EVENT_TYPE_MOTION) {
         int32_t source = AInputEvent_getSource(event);
         if (source & AINPUT_SOURCE_JOYSTICK) {
-            // analog sticks
+            g_ShowControls = false;
+
             g_MoveX = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_X, 0);
             g_MoveY = -AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_Y, 0);
-            g_LookX = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_RX, 0);
-            g_LookY = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_RY, 0);
+
+            float rx = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_RX, 0);
+            float ry = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_RY, 0);
+            const float dead = 0.15f;
+            auto dz = [dead](float v) {
+                if (fabsf(v) < dead) return 0.0f;
+                return (v > 0.0f ? v - dead : v + dead) / (1.0f - dead);
+            };
+            g_LookX = dz(rx);
+            g_LookY = dz(ry);
+
             float hatX = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_HAT_X, 0);
             float hatY = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_HAT_Y, 0);
             if (hatX < -0.5f) g_MoveX -= 1.0f;
@@ -1158,6 +1176,7 @@ static int32_t HandleInput(struct android_app* app, AInputEvent* event) {
             if (hatY >  0.5f) g_MoveY -= 1.0f;
             return 1;
         }
+
         if (source & AINPUT_SOURCE_TOUCHSCREEN) {
             int32_t action = AMotionEvent_getAction(event);
             int32_t masked = action & AMOTION_EVENT_ACTION_MASK;
@@ -1165,17 +1184,37 @@ static int32_t HandleInput(struct android_app* app, AInputEvent* event) {
                           AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
             int count = AMotionEvent_getPointerCount(event);
 
-            // Handle DOWN/MOVE/UP for each pointer carefully. Only use the
-            // primary pointer for stick/cam to keep it simple.
             float x = AMotionEvent_getX(event, 0);
             float y = AMotionEvent_getY(event, 0);
             float halfW = g_Width * 0.45f;
 
             if (masked == AMOTION_EVENT_ACTION_DOWN) {
-                if (TouchInJumpButton(x, y)) {
-                    g_JumpPressed = true;
-                    g_JumpPointer = AMotionEvent_getPointerId(event, 0);
-                } else if (x < halfW) {
+                // Always-visible CTRL toggle
+                if (TouchInRect(x, y, CtrlBtnX(), CtrlBtnY(), CtrlBtnSize(), CtrlBtnSize())) {
+                    g_ShowControls = !g_ShowControls;
+                    return 1;
+                }
+
+                if (g_ShowControls) {
+                    if (TouchInRect(x, y, JumpBtnX(), JumpBtnY(), JumpBtnSize(), JumpBtnSize())) {
+                        g_JumpPressed = true;
+                        g_JumpPointer = AMotionEvent_getPointerId(event, 0);
+                        return 1;
+                    }
+                    for (int i = 0; i < 4; ++i) {
+                        if (TouchInRect(x, y, UtilBtnX(i), UtilBtnY(), UtilBtnSize(), UtilBtnSize())) {
+                            switch (i) {
+                                case 0: g_SpawnPressed = true; break;
+                                case 1: g_ClearPressed = true; break;
+                                case 2: g_CyclePressed = true; break;
+                                case 3: g_RespawnPressed = true; break;
+                            }
+                            return 1;
+                        }
+                    }
+                }
+
+                if (x < halfW) {
                     g_StickPointer = AMotionEvent_getPointerId(event, 0);
                     g_StickStartX = x; g_StickStartY = y;
                     g_StickCurX = x; g_StickCurY = y;
@@ -1185,7 +1224,10 @@ static int32_t HandleInput(struct android_app* app, AInputEvent* event) {
                     g_CamDownTime = Now();
                     g_CamMoved = false;
                 }
-            } else if (masked == AMOTION_EVENT_ACTION_MOVE) {
+                return 1;
+            }
+
+            if (masked == AMOTION_EVENT_ACTION_MOVE) {
                 int stickIdx = -1, camIdx = -1;
                 for (int i = 0; i < count; ++i) {
                     int pid = AMotionEvent_getPointerId(event, i);
@@ -1198,7 +1240,7 @@ static int32_t HandleInput(struct android_app* app, AInputEvent* event) {
                     float radius = g_Height * 0.15f;
                     float dx = (g_StickCurX - g_StickStartX) / radius;
                     float dy = (g_StickCurY - g_StickStartY) / radius;
-                    g_MoveX = Clamp(dx, -1.0f, 1.0f);
+                    g_MoveX = Clamp(-dx, -1.0f, 1.0f);
                     g_MoveY = Clamp(-dy, -1.0f, 1.0f);
                 }
                 if (camIdx >= 0) {
@@ -1210,9 +1252,12 @@ static int32_t HandleInput(struct android_app* app, AInputEvent* event) {
                     g_CamPitch = Clamp(g_CamPitch + dy * 0.005f, 0.05f, 1.4f);
                     g_CamLastX = cx; g_CamLastY = cy;
                 }
-            } else if (masked == AMOTION_EVENT_ACTION_UP ||
-                       masked == AMOTION_EVENT_ACTION_POINTER_UP ||
-                       masked == AMOTION_EVENT_ACTION_CANCEL) {
+                return 1;
+            }
+
+            if (masked == AMOTION_EVENT_ACTION_UP ||
+                masked == AMOTION_EVENT_ACTION_POINTER_UP ||
+                masked == AMOTION_EVENT_ACTION_CANCEL) {
                 int pointerId = AMotionEvent_getPointerId(event, idx);
                 if (pointerId == g_JumpPointer) {
                     g_JumpPointer = -1;
@@ -1220,12 +1265,11 @@ static int32_t HandleInput(struct android_app* app, AInputEvent* event) {
                     g_StickPointer = -1;
                     g_MoveX = g_MoveY = 0.0f;
                 } else if (pointerId == g_CamPointer) {
-                    // tap = jump if the touch was short and didn't move
                     if (!g_CamMoved && (Now() - g_CamDownTime) < 0.3) g_JumpPressed = true;
                     g_CamPointer = -1;
                 }
+                return 1;
             }
-            return 1;
         }
     }
     return 0;
@@ -1325,7 +1369,6 @@ void android_main(struct android_app* app) {
         float dt = (float)fmin(frameStart - last, 0.05);
         last = frameStart;
 
-        // periodic FPS / work-time measurement
         if (frameStart - fpsStart >= 0.5) {
             fps = (int)(frames / (frameStart - fpsStart) + 0.5);
             workMs = frames ? (float)(workSum / frames * 1000.0) : 0.0f;
@@ -1346,7 +1389,7 @@ void android_main(struct android_app* app) {
         if (g_CapFPS) {
             double target = frameStart + 1.0 / 60.0;
             while (Now() < target) {
-                struct timespec ts = { 0, 1000000 }; // 1 ms
+                struct timespec ts = { 0, 1000000 };
                 nanosleep(&ts, NULL);
             }
         }

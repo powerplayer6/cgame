@@ -1,6 +1,10 @@
 @echo off
 setlocal
 
+del base.apk
+del aligned.apk
+del spiral.apk
+
 if not exist "main_android.cpp" (
     echo ERROR: main_android.cpp not found in %CD%
     exit /b 1
