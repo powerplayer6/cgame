@@ -1,6 +1,6 @@
 // Spiral Staircase Platformer - PC version (Win32, software renderer)
 //
-// Build (MinGW):  g++ -O2 -std=c++17 main.cpp -o spiral.exe -mwindows -static -lgdi32 -lwinmm
+// Build (MinGW):  g++ -O2 -std=c++17 main.cpp -o spiral.exe -mwindows -static -lgdi32 -lwinmm -lxinput9_1_0
 // Build (MSVC):   cl /O2 /EHsc main.cpp
 //
 // Controls
@@ -16,12 +16,25 @@
 //   R                  respawn (resets coins once you have them all)
 //   T                  toggle 60 FPS cap
 //   K                  next player skin
+//
+// XInput controller
+//   Left stick         move (the cube snaps to face the camera direction)
+//   Right stick        orbit and tilt the camera
+//   LB / RB            turn camera and cube left / right
+//   D-pad up / down    zoom in / out
+//   A                  jump
+//   Y / X              spawn / clear stress cubes
+//   B                  cycle cube shadows / collisions
+//   Start              respawn
+//   Back               toggle 60 FPS cap (acts when released)
+//   Back + A           next player skin
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
 #include <windowsx.h>
 #include <mmsystem.h>
+#include <xinput.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +47,7 @@
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "winmm.lib")
+#pragma comment(lib, "xinput9_1_0.lib")
 #endif
 
 static const int SCREEN_WIDTH  = 800;
@@ -731,6 +745,42 @@ static void ResolvePlatformCollisions() {
     }
 }
 
+// First connected controller. Returns false, with a zeroed state, if there is none.
+static bool ReadController(XINPUT_GAMEPAD& pad) {
+    static int slot = -1;
+    static ULONGLONG nextScan = 0;
+    XINPUT_STATE state = {};
+    pad = XINPUT_GAMEPAD();
+
+    if (slot >= 0 && XInputGetState(slot, &state) == ERROR_SUCCESS) {
+        pad = state.Gamepad;
+        return true;
+    }
+    slot = -1;
+    // asking about empty slots is slow, so only look for a controller once a second
+    if (GetTickCount64() < nextScan) return false;
+    nextScan = GetTickCount64() + 1000;
+    for (int i = 0; i < 4; ++i) {
+        if (XInputGetState(i, &state) == ERROR_SUCCESS) {
+            slot = i;
+            pad = state.Gamepad;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Turns raw stick values into -1..1 with a round dead zone
+static void Stick(short rawX, short rawY, int deadZone, float& x, float& y) {
+    x = y = 0.0f;
+    float fx = (float)rawX, fy = (float)rawY;
+    float len = sqrtf(fx * fx + fy * fy);
+    if (len <= deadZone) return;
+    float amount = std::min((len - deadZone) / (32767.0f - deadZone), 1.0f);
+    x = fx / len * amount;
+    y = fy / len * amount;
+}
+
 // Returns true if the number of cubes or the shadow setting changed.
 static bool Update(HWND hwnd, float dt) {
     static bool previous[256];
@@ -742,17 +792,34 @@ static bool Update(HWND hwnd, float dt) {
         return result;
     };
 
+    XINPUT_GAMEPAD pad = XINPUT_GAMEPAD();
+    if (focused) ReadController(pad);
+    static WORD previousButtons = 0;
+    const WORD held = pad.wButtons;
+    const WORD tapped = held & ~previousButtons;
+    const WORD released = previousButtons & ~held;
+    previousButtons = held;
+
+    // Back + A changes skin. Back alone toggles the FPS cap on release.
+    static bool comboUsed = false;
+    const bool backHeld = (held & XINPUT_GAMEPAD_BACK) != 0;
+    const bool skinCombo = backHeld && (held & XINPUT_GAMEPAD_A) &&
+                           (tapped & (XINPUT_GAMEPAD_BACK | XINPUT_GAMEPAD_A));
+    if (skinCombo) comboUsed = true;
+    const bool padCapToggle = (released & XINPUT_GAMEPAD_BACK) && !comboUsed && focused;
+    if (!(held & (XINPUT_GAMEPAD_BACK | XINPUT_GAMEPAD_A))) comboUsed = false;
+
     bool changed = false;
-    if (pressed('K')) g_Skin = (g_Skin + 1) % SKIN_COUNT;
-    if (pressed('T')) { g_CapFPS = !g_CapFPS; changed = true; }
-    if (pressed('F')) { SpawnBouncers(); changed = true; }
-    if (pressed('C')) { g_BouncerCount = 0; changed = true; }
-    if (pressed('V')) { // cycles through all four combinations
+    if (pressed('K') || skinCombo) g_Skin = (g_Skin + 1) % SKIN_COUNT;
+    if (pressed('T') || padCapToggle) { g_CapFPS = !g_CapFPS; changed = true; }
+    if (pressed('F') || (tapped & XINPUT_GAMEPAD_Y)) { SpawnBouncers(); changed = true; }
+    if (pressed('C') || (tapped & XINPUT_GAMEPAD_X)) { g_BouncerCount = 0; changed = true; }
+    if (pressed('V') || (tapped & XINPUT_GAMEPAD_B)) { // cycles through all four combinations
         g_BouncerShadows = !g_BouncerShadows;
         if (g_BouncerShadows) g_Collisions = !g_Collisions;
         changed = true;
     }
-    if (pressed('R')) {
+    if (pressed('R') || (tapped & XINPUT_GAMEPAD_START)) {
         g_PlayerPos = SPAWN;
         g_PlayerVelY = 0.0f;
         if (g_CoinsTaken == COIN_COUNT) InitCoins();
@@ -761,8 +828,25 @@ static bool Update(HWND hwnd, float dt) {
     if (down('Q')) { g_CamYaw -= TURN_SPEED * dt; g_PlayerYaw = g_CamYaw; }
     if (down('E')) { g_CamYaw += TURN_SPEED * dt; g_PlayerYaw = g_CamYaw; }
 
-    float mx = (down('D') ? 1.0f : 0.0f) - (down('A') ? 1.0f : 0.0f);
-    float my = (down('W') ? 1.0f : 0.0f) - (down('S') ? 1.0f : 0.0f);
+    // controller camera, rotation and zoom
+    float lookX, lookY, stickX, stickY;
+    Stick(pad.sThumbRX, pad.sThumbRY, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE, lookX, lookY);
+    Stick(pad.sThumbLX, pad.sThumbLY, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE, stickX, stickY);
+    g_CamYaw -= lookX * 2.8f * dt; // horizontal look is inverted
+    g_CamPitch = Clamp(g_CamPitch - lookY * 1.8f * dt, 0.05f, 1.4f); // stick up looks up
+    // bumpers turn camera and cube by the same amount, in the PSP's L / R directions
+    float turn = 0.0f;
+    if (held & XINPUT_GAMEPAD_LEFT_SHOULDER)  turn -= TURN_SPEED * dt;
+    if (held & XINPUT_GAMEPAD_RIGHT_SHOULDER) turn += TURN_SPEED * dt;
+    g_CamYaw += turn;
+    g_PlayerYaw += turn;
+    if (held & XINPUT_GAMEPAD_DPAD_UP)   g_CamDistance = Clamp(g_CamDistance - 8.0f * dt, 2.0f, 30.0f);
+    if (held & XINPUT_GAMEPAD_DPAD_DOWN) g_CamDistance = Clamp(g_CamDistance + 8.0f * dt, 2.0f, 30.0f);
+    // moving with the stick turns the cube to face where the camera looks
+    if (stickX != 0.0f || stickY != 0.0f) g_PlayerYaw = g_CamYaw;
+
+    float mx = (down('D') ? 1.0f : 0.0f) - (down('A') ? 1.0f : 0.0f) + stickX;
+    float my = (down('W') ? 1.0f : 0.0f) - (down('S') ? 1.0f : 0.0f) + stickY;
     float len = sqrtf(mx * mx + my * my);
     if (len > 1.0f) { mx /= len; my /= len; }
     float s = sinf(g_PlayerYaw), c = cosf(g_PlayerYaw);
@@ -770,7 +854,8 @@ static bool Update(HWND hwnd, float dt) {
     g_PlayerPos.z = Clamp(g_PlayerPos.z + ( c * my + s * mx) * MOVE_SPEED * dt, -15.5f, 15.5f);
 
     const bool wasGrounded = g_IsGrounded;
-    if (down(VK_SPACE) && g_IsGrounded) {
+    const bool padJump = (held & XINPUT_GAMEPAD_A) && !backHeld && !comboUsed;
+    if ((down(VK_SPACE) || padJump) && g_IsGrounded) {
         g_PlayerVelY = JUMP_FORCE;
         g_IsGrounded = false;
         g_PlayerSquash.v += 3.0f;
