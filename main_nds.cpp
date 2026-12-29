@@ -413,7 +413,7 @@ static void DrawShadow(float x, float y, float z, float half) {
     float cx = g_Light.x + t * (x - g_Light.x), cz = g_Light.z + t * (z - g_Light.z);
     float h = half * t;
     if (fabsf(cx) + h > 16.0f || fabsf(cz) + h > 16.0f) return;
-    const v16 up = V(0.03f);
+    const v16 up = V(0.1f);        // was V(0.03f)
     glVertex3v16(V(cx - h), up, V(cz - h));
     glVertex3v16(V(cx + h), up, V(cz - h));
     glVertex3v16(V(cx + h), up, V(cz + h));
@@ -427,7 +427,7 @@ static void Render() {
 
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
-    gluPerspective(65.0f, 256.0f / 192.0f, 0.1f, 20.0f);
+    gluPerspective(65.0f, 256.0f / 192.0f, 0.25f, 20.0f);   // was 0.1f
     glScalef32(inttof32(-1), inttof32(1), inttof32(1)); // the game is left-handed
 
     glMatrixMode(GL_MODELVIEW);
